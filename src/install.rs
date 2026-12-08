@@ -269,7 +269,44 @@ fn rule_files(homes: &HomePaths, t3_dirs: &[PathBuf]) -> Vec<RuleTarget> {
     files
 }
 
+fn is_backup_file_name(name: &str, base_name: &str) -> bool {
+    let Some(rest) = name.strip_prefix(base_name) else {
+        return false;
+    };
+    rest == ".fastsh.bak"
+        || rest
+            .strip_prefix(".fastsh.bak.")
+            .is_some_and(|suffix| {
+                !suffix.is_empty()
+                    && suffix.bytes().all(|b| b.is_ascii_digit())
+                    && suffix.parse::<usize>().is_ok()
+            })
+}
+
 fn backup_customized_rule(path: &Path, current_bytes: &[u8]) -> Result<bool, String> {
+    // 欠番があっても重複バックアップを作らないよう、先に既存の .fastsh.bak* を全件確認する
+    if let (Some(parent), Some(base_name)) =
+        (path.parent(), path.file_name().and_then(|n| n.to_str()))
+    {
+        let dir = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                if entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| is_backup_file_name(name, base_name))
+                    && fs::read(entry.path()).is_ok_and(|bytes| bytes == current_bytes)
+                {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+
     let mut index = 0usize;
     loop {
         let mut bak = path.as_os_str().to_os_string();
@@ -280,9 +317,6 @@ fn backup_customized_rule(path: &Path, current_bytes: &[u8]) -> Result<bool, Str
         }
         let slot = PathBuf::from(bak);
         if slot.exists() || slot.symlink_metadata().is_ok() {
-            if fs::read(&slot).is_ok_and(|bytes| bytes == current_bytes) {
-                return Ok(false);
-            }
             index += 1;
             continue;
         }
@@ -339,7 +373,11 @@ struct CodeFence {
 
 impl CodeFence {
     fn parse(line: &str) -> Option<(Self, &str)> {
-        let body = line.trim_start_matches([' ', '\t']);
+        // CommonMark: 先頭インデントは 0..=3 個の半角スペースのみ（4個以上やタブはインデントコードブロック）
+        let body = line.trim_start_matches(' ');
+        if line.len() - body.len() > 3 {
+            return None;
+        }
         let marker = body.chars().next().filter(|c| matches!(c, '`' | '~'))?;
         let info = body.trim_start_matches(marker);
         let len = body.len() - info.len();
@@ -2530,6 +2568,7 @@ mod tests {
             "```md\n<!-- fastsh:start -->\nexample\n<!-- fastsh:end -->\n```\n",
             "\u{FEFF}~~~\r\n<!-- fastsh:start -->\r\n<!-- fastsh:end -->\r\n~~~  \r\n",
             "   ````\n```\n~~~~\n<!-- fastsh:start -->\n<!-- fastsh:end -->\n````\n",
+            "    ```md\n\nnormal paragraph\n",
             " - list item\n    ```md\n    <!-- fastsh:start -->\n    <!-- fastsh:end -->\n    ```\n",
             "    <!-- fastsh:start -->\n    <!-- fastsh:end -->\n",
             "\t<!-- fastsh:start -->\n\t<!-- fastsh:end -->\n",
@@ -2630,6 +2669,14 @@ mod tests {
         assert!(!rules_dir.join("fastsh.md.fastsh.bak.2").exists());
 
         fs::remove_file(&bak).unwrap();
+        fs::write(&rule, "# second edit\n").unwrap();
+        run_install_with_opts(&homes, &src_exe, false, None, true, true).unwrap();
+        assert!(
+            !bak.exists(),
+            "matching .fastsh.bak.1 should prevent recreating .fastsh.bak"
+        );
+        assert_eq!(fs::read_to_string(&rule).unwrap(), AGENT_RULE_CONTENT);
+
         fs::remove_file(&bak1).unwrap();
         run_install_with_opts(&homes, &src_exe, false, None, true, true).unwrap();
         assert!(!bak.exists(), "unchanged rule file needs no backup");
