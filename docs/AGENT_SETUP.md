@@ -20,7 +20,7 @@
 
 Restart your client (or reload MCP servers), then run `fastsh doctor`.
 
-- **Installed by `--with-rules`:** Writes hybrid usage rules (prefer `fastsh`, keep the native shell for shell features) for Antigravity (including each T3 Code instance), Claude Code, and Codex CLI (a `<!-- fastsh:start -->` block in `~/.codex/AGENTS.md`) plus `PreToolUse` hooks (`hooks.json` / `settings.json`) calling `fastsh hook <antigravity|claude-code>`. The hooks block native shell calls, so add `--no-hooks` to keep the setup hybrid. Hooks fail open (`ask` / `{}`) on missing binary, daemons, `FASTSH_DISABLE_HOOK=1`, or commands containing `# allow-shell`.
+- **Installed by `--with-rules`:** Writes hybrid usage rules (prefer `fastsh`, keep the native shell for shell features) for Antigravity (including each T3 Code instance), Claude Code, and Codex CLI (a `<!-- fastsh:start -->` block in `~/.codex/AGENTS.md`) plus `PreToolUse` hooks (`hooks.json` / `settings.json`) calling `fastsh hook <antigravity|claude-code>`. The hooks block native shell calls, so add `--no-hooks` to keep the setup hybrid (this also removes `fastsh` hooks left by an earlier install). Hooks fail open (`ask` / `{}`) on missing binary, daemons, `FASTSH_DISABLE_HOOK=1`, or commands containing `# allow-shell`.
 - **Clean uninstall:** Removes `fastsh` MCP entries, installed rules, `fastsh` hook entries, and the Start Menu shortcut (`%APPDATA%\Microsoft\Windows\Start Menu\Programs\fastsh.lnk`):
   ```powershell
   fastsh uninstall

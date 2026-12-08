@@ -87,7 +87,6 @@ struct AgentTarget {
     kind: ConfigKind,
 }
 
-/// T3 Code が管理する Antigravity インスタンスのディレクトリを名前順で返す。
 fn detect_t3_antigravity_dirs(homes: &HomePaths) -> Vec<PathBuf> {
     let base = homes
         .user_profile
@@ -229,49 +228,70 @@ fn is_claude_code_present(homes: &HomePaths) -> bool {
     homes.user_profile.join(".claude.json").is_file() || homes.user_profile.join(".claude").is_dir()
 }
 
-/// 専用ルールファイルの一覧を (パス, 内容, インストール対象か) で返す。
-fn rule_files(homes: &HomePaths, t3_dirs: &[PathBuf]) -> Vec<(PathBuf, &'static str, bool)> {
+struct RuleTarget {
+    path: PathBuf,
+    content: &'static str,
+    detected: bool,
+}
+
+struct HookTarget {
+    path: PathBuf,
+    detected: bool,
+}
+
+fn rule_files(homes: &HomePaths, t3_dirs: &[PathBuf]) -> Vec<RuleTarget> {
     let claude_dir = homes.user_profile.join(".claude");
     let gemini_dir = homes.user_profile.join(".gemini");
     let agy_ide_dir = gemini_dir.join("antigravity");
 
     let mut files = vec![
-        (
-            claude_dir.join("rules").join("fastsh.md"),
-            AGENT_RULE_CONTENT,
-            is_claude_code_present(homes),
-        ),
-        (
-            gemini_dir.join("config").join("rules").join("fastsh.md"),
-            AGY_ALWAYS_ON_RULE_CONTENT,
-            gemini_dir.is_dir(),
-        ),
-        (
-            agy_ide_dir.join("global_workflows").join("fastsh.md"),
-            AGENT_RULE_CONTENT,
-            agy_ide_dir.is_dir(),
-        ),
+        RuleTarget {
+            path: claude_dir.join("rules").join("fastsh.md"),
+            content: AGENT_RULE_CONTENT,
+            detected: is_claude_code_present(homes),
+        },
+        RuleTarget {
+            path: gemini_dir.join("config").join("rules").join("fastsh.md"),
+            content: AGY_ALWAYS_ON_RULE_CONTENT,
+            detected: gemini_dir.is_dir(),
+        },
+        RuleTarget {
+            path: agy_ide_dir.join("global_workflows").join("fastsh.md"),
+            content: AGENT_RULE_CONTENT,
+            detected: agy_ide_dir.is_dir(),
+        },
     ];
-    files.extend(t3_dirs.iter().map(|dir| {
-        (
-            dir.join("config").join("rules").join("fastsh.md"),
-            AGY_ALWAYS_ON_RULE_CONTENT,
-            true,
-        )
+    files.extend(t3_dirs.iter().map(|dir| RuleTarget {
+        path: dir.join("config").join("rules").join("fastsh.md"),
+        content: AGY_ALWAYS_ON_RULE_CONTENT,
+        detected: true,
     }));
     files
 }
 
-/// Antigravity 形式の hooks.json の一覧を (パス, インストール対象か) で返す。
-fn antigravity_hook_files(homes: &HomePaths, t3_dirs: &[PathBuf]) -> Vec<(PathBuf, bool)> {
+fn write_rule_file(path: &Path, content: &str) -> Result<bool, String> {
+    let customized =
+        path.is_file() && fs::read(path).map_or(true, |bytes| bytes != content.as_bytes());
+    let backed_up = customized && ensure_backup(path)?;
+    atomic_write_text(path, content)?;
+    Ok(backed_up)
+}
+
+fn antigravity_hook_files(homes: &HomePaths, t3_dirs: &[PathBuf]) -> Vec<HookTarget> {
     let gemini_dir = homes.user_profile.join(".gemini");
-    let mut files = vec![(gemini_dir.join("config").join("hooks.json"), gemini_dir.is_dir())];
-    files.extend(
-        t3_dirs
-            .iter()
-            .map(|dir| (dir.join("config").join("hooks.json"), true)),
-    );
+    let mut files = vec![HookTarget {
+        path: gemini_dir.join("config").join("hooks.json"),
+        detected: gemini_dir.is_dir(),
+    }];
+    files.extend(t3_dirs.iter().map(|dir| HookTarget {
+        path: dir.join("config").join("hooks.json"),
+        detected: true,
+    }));
     files
+}
+
+fn claude_settings_path(homes: &HomePaths) -> PathBuf {
+    homes.user_profile.join(".claude").join("settings.json")
 }
 
 const RULE_BLOCK_START: &str = "<!-- fastsh:start -->";
@@ -281,17 +301,52 @@ fn codex_agents_md_path(homes: &HomePaths) -> PathBuf {
     homes.user_profile.join(".codex").join("AGENTS.md")
 }
 
-/// マーカー行で囲まれた fastsh ブロックのバイト範囲を返す。
-/// 対になっていない開始マーカーがあっても、終了マーカーに最も近い開始マーカーを採るのでユーザーの本文は含まれない。
+struct CodeFence {
+    marker: char,
+    len: usize,
+}
+
+impl CodeFence {
+    fn parse(line: &str) -> Option<(Self, &str)> {
+        let body = line.trim_start_matches(' ');
+        if line.len() - body.len() > 3 {
+            return None;
+        }
+        let marker = body.chars().next().filter(|c| matches!(c, '`' | '~'))?;
+        let info = body.trim_start_matches(marker);
+        let len = body.len() - info.len();
+        (len >= 3).then_some((Self { marker, len }, info))
+    }
+
+    fn opening(line: &str) -> Option<Self> {
+        let (fence, info) = Self::parse(line)?;
+        // CommonMark: バッククォートのフェンスは情報文字列にバッククォートを含められない
+        (fence.marker == '~' || !info.contains('`')).then_some(fence)
+    }
+
+    fn is_closed_by(&self, line: &str) -> bool {
+        Self::parse(line).is_some_and(|(fence, rest)| {
+            fence.marker == self.marker && fence.len >= self.len && rest.trim().is_empty()
+        })
+    }
+}
+
 fn managed_block_range(text: &str) -> Option<std::ops::Range<usize>> {
     let mut offset = 0;
-    let mut start = None;
+    let mut nearest_open_offset = None;
+    let mut open_fence: Option<CodeFence> = None;
     for line in text.split_inclusive('\n') {
-        let marker = strip_bom(line).trim();
-        if marker == RULE_BLOCK_START {
-            start = Some(offset);
-        } else if marker == RULE_BLOCK_END {
-            if let Some(begin) = start {
+        let content = strip_bom(line);
+        if let Some(fence) = &open_fence {
+            if fence.is_closed_by(content) {
+                open_fence = None;
+            }
+        } else if let Some(fence) = CodeFence::opening(content) {
+            open_fence = Some(fence);
+        } else if content.trim() == RULE_BLOCK_START {
+            nearest_open_offset = Some(offset);
+        } else if content.trim() == RULE_BLOCK_END {
+            if let Some(begin) = nearest_open_offset {
                 return Some(begin..offset + line.len());
             }
         }
@@ -327,9 +382,20 @@ fn upsert_managed_block(path: &Path, body: &str) -> Result<bool, String> {
     if updated == existing {
         return Ok(false);
     }
+    if managed_block_range(&updated).is_none() {
+        return Err("an unclosed code fence would hide the fastsh block; close it and rerun".to_string());
+    }
     let backed_up = has_user_text && ensure_backup(path)?;
     atomic_write_text(path, &updated)?;
     Ok(backed_up)
+}
+
+fn trim_appended_block_separator<'a>(before: &'a str, after: &str) -> &'a str {
+    if !after.is_empty() || !(before.ends_with("\n\n") || before.ends_with("\n\r\n")) {
+        return before;
+    }
+    let before = before.strip_suffix('\n').unwrap_or(before);
+    before.strip_suffix('\r').unwrap_or(before)
 }
 
 fn remove_managed_block(path: &Path) -> Result<bool, String> {
@@ -337,13 +403,8 @@ fn remove_managed_block(path: &Path) -> Result<bool, String> {
     let Some(range) = managed_block_range(&existing) else {
         return Ok(false);
     };
-    let mut before = &existing[..range.start];
     let after = &existing[range.end..];
-    // 末尾に追記したときの区切り用の空行も取り除く
-    if after.is_empty() && (before.ends_with("\n\n") || before.ends_with("\n\r\n")) {
-        before = before.strip_suffix('\n').unwrap_or(before);
-        before = before.strip_suffix('\r').unwrap_or(before);
-    }
+    let before = trim_appended_block_separator(&existing[..range.start], after);
     let mut remaining = format!("{before}{after}");
     if strip_bom(&remaining).trim().is_empty() {
         remaining.clear();
@@ -709,16 +770,20 @@ pub fn run_install_with_opts(
         let t3_dirs = detect_t3_antigravity_dirs(homes);
 
         out.push_str("\nAgent Rules:\n");
-        for (rule, content, wanted) in rule_files(homes, &t3_dirs) {
-            if !wanted {
+        for rule in rule_files(homes, &t3_dirs) {
+            if !rule.detected {
                 continue;
             }
+            let path = rule.path.display();
             if dry_run {
-                out.push_str(&format!("  ✔ would write {}\n", rule.display()));
+                out.push_str(&format!("  ✔ would write {path}\n"));
             } else {
-                match atomic_write_text(&rule, content) {
-                    Ok(()) => out.push_str(&format!("  ✔ wrote {}\n", rule.display())),
-                    Err(e) => out.push_str(&format!("  ✗ failed {}: {e}\n", rule.display())),
+                match write_rule_file(&rule.path, rule.content) {
+                    Ok(bak) => {
+                        let note = if bak { " (backup saved)" } else { "" };
+                        out.push_str(&format!("  ✔ wrote {path}{note}\n"));
+                    }
+                    Err(e) => out.push_str(&format!("  ✗ failed {path}: {e}\n")),
                 }
             }
         }
@@ -739,9 +804,11 @@ pub fn run_install_with_opts(
 
         let agy_hook_targets: Vec<PathBuf> = antigravity_hook_files(homes, &t3_dirs)
             .into_iter()
-            .filter_map(|(path, wanted)| wanted.then_some(path))
+            .filter_map(|hook| hook.detected.then_some(hook.path))
             .collect();
-        if !no_hooks && (!agy_hook_targets.is_empty() || claude_detected) {
+        if no_hooks {
+            remove_installed_hooks(homes, &t3_dirs, dry_run, &mut out);
+        } else if !agy_hook_targets.is_empty() || claude_detected {
             out.push_str("\nEnforcement Hooks:\n");
             for agy_hooks in &agy_hook_targets {
                 if dry_run {
@@ -756,7 +823,7 @@ pub fn run_install_with_opts(
                     }
                 }
             }
-            let claude_settings = homes.user_profile.join(".claude").join("settings.json");
+            let claude_settings = claude_settings_path(homes);
             if claude_detected {
                 if dry_run {
                     out.push_str(&format!("  ✔ would update {}\n", claude_settings.display()));
@@ -853,7 +920,7 @@ pub fn run_uninstall_with_paths(homes: &HomePaths, dry_run: bool) -> Result<Stri
     let t3_dirs = detect_t3_antigravity_dirs(homes);
     let existing_rules: Vec<PathBuf> = rule_files(homes, &t3_dirs)
         .into_iter()
-        .map(|(path, _, _)| path)
+        .map(|rule| rule.path)
         .filter(|p| p.is_file())
         .collect();
     let agents_md = codex_agents_md_path(homes);
@@ -887,12 +954,34 @@ pub fn run_uninstall_with_paths(homes: &HomePaths, dry_run: bool) -> Result<Stri
         }
     }
 
-    let agy_hook_targets: Vec<PathBuf> = antigravity_hook_files(homes, &t3_dirs)
+    remove_installed_hooks(homes, &t3_dirs, dry_run, &mut out);
+
+    let shortcut_path = start_menu_shortcut_path(homes);
+    if shortcut_path.is_file() {
+        out.push_str("\nStart Menu:\n");
+        if dry_run {
+            out.push_str(&format!("  ✔ would remove {}\n", shortcut_path.display()));
+        } else {
+            match remove_start_menu_shortcut(&shortcut_path) {
+                Ok(true) => out.push_str(&format!("  ✔ removed {}\n", shortcut_path.display())),
+                Ok(false) => {}
+                Err(e) => out.push_str(&format!("  ✗ failed {}: {e}\n", shortcut_path.display())),
+            }
+        }
+    }
+
+    let ms = start.elapsed().as_millis();
+    out.push_str(&format!("\n[{ms}ms · uninstall]"));
+    Ok(out)
+}
+
+fn remove_installed_hooks(homes: &HomePaths, t3_dirs: &[PathBuf], dry_run: bool, out: &mut String) {
+    let agy_hook_targets: Vec<PathBuf> = antigravity_hook_files(homes, t3_dirs)
         .into_iter()
-        .map(|(path, _)| path)
+        .map(|hook| hook.path)
         .filter(|p| antigravity_hooks_has_fastsh(p))
         .collect();
-    let claude_settings = homes.user_profile.join(".claude").join("settings.json");
+    let claude_settings = claude_settings_path(homes);
     let has_claude_hook = claude_settings_has_fastsh(&claude_settings);
     if !agy_hook_targets.is_empty() || has_claude_hook {
         out.push_str("\nEnforcement Hooks:\n");
@@ -922,24 +1011,6 @@ pub fn run_uninstall_with_paths(homes: &HomePaths, dry_run: bool) -> Result<Stri
             }
         }
     }
-
-    let shortcut_path = start_menu_shortcut_path(homes);
-    if shortcut_path.is_file() {
-        out.push_str("\nStart Menu:\n");
-        if dry_run {
-            out.push_str(&format!("  ✔ would remove {}\n", shortcut_path.display()));
-        } else {
-            match remove_start_menu_shortcut(&shortcut_path) {
-                Ok(true) => out.push_str(&format!("  ✔ removed {}\n", shortcut_path.display())),
-                Ok(false) => {}
-                Err(e) => out.push_str(&format!("  ✗ failed {}: {e}\n", shortcut_path.display())),
-            }
-        }
-    }
-
-    let ms = start.elapsed().as_millis();
-    out.push_str(&format!("\n[{ms}ms · uninstall]"));
-    Ok(out)
 }
 
 fn install_binary(source_exe: &Path, target_exe: &Path) -> Result<(), String> {
@@ -2416,13 +2487,104 @@ mod tests {
         let (base, homes) = temp_homes("managed_block");
         let path = homes.user_profile.join("AGENTS.md");
 
-        for original in ["", "a\n", "a\n\n", "a\r\nb\r\n", "<!-- fastsh:start -->\nkeep\n"] {
+        for original in [
+            "",
+            "a\n",
+            "a\n\n",
+            "a\r\nb\r\n",
+            "<!-- fastsh:start -->\nkeep\n",
+            "```a``` is inline code\n",
+            "```md\n<!-- fastsh:start -->\nexample\n<!-- fastsh:end -->\n```\n",
+            "\u{FEFF}~~~\r\n<!-- fastsh:start -->\r\n<!-- fastsh:end -->\r\n~~~  \r\n",
+            "   ````\n```\n~~~~\n<!-- fastsh:start -->\n<!-- fastsh:end -->\n````\n",
+        ] {
             fs::write(&path, original).unwrap();
             upsert_managed_block(&path, "body").unwrap();
+            let installed = fs::read_to_string(&path).unwrap();
+            assert!(installed.starts_with(original), "{original:?}");
             upsert_managed_block(&path, "body").unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), installed);
             assert!(remove_managed_block(&path).unwrap());
             assert_eq!(fs::read_to_string(&path).unwrap(), original);
+            assert!(!remove_managed_block(&path).unwrap());
+            assert_eq!(fs::read_to_string(&path).unwrap(), original);
         }
+
+        let unclosed = "```\nnever closed\n";
+        fs::write(&path, unclosed).unwrap();
+        assert!(upsert_managed_block(&path, "body").is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), unclosed);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn reinstall_with_no_hooks_removes_only_fastsh_hooks() {
+        let (base, homes) = temp_homes("no_hooks_converge");
+        let t3_config = homes
+            .user_profile
+            .join(".t3")
+            .join("userdata")
+            .join("providers")
+            .join("antigravity")
+            .join("ac0a3dfd")
+            .join("config");
+        let claude_dir = homes.user_profile.join(".claude");
+        fs::create_dir_all(&t3_config).unwrap();
+        fs::create_dir_all(&claude_dir).unwrap();
+
+        let t3_hooks = t3_config.join("hooks.json");
+        let t3_original = json!({"user-lint": {"PostToolUse": []}});
+        fs::write(&t3_hooks, t3_original.to_string()).unwrap();
+        let cc_settings = claude_dir.join("settings.json");
+        let cc_original = json!({
+            "model": "sonnet",
+            "hooks": {"PreToolUse": [
+                {"matcher": "Edit", "hooks": [{"type": "command", "command": "user-check.sh"}]}
+            ]}
+        });
+        fs::write(&cc_settings, cc_original.to_string()).unwrap();
+
+        let read_json = |p: &Path| serde_json::from_str::<Value>(&fs::read_to_string(p).unwrap()).unwrap();
+        let src_exe = std::env::current_exe().unwrap();
+        run_install_with_opts(&homes, &src_exe, false, None, true, false).unwrap();
+        assert!(antigravity_hooks_has_fastsh(&t3_hooks));
+        assert!(claude_settings_has_fastsh(&cc_settings));
+
+        let dry = run_install_with_opts(&homes, &src_exe, true, None, true, true).unwrap();
+        for path in [&t3_hooks, &cc_settings] {
+            assert!(dry.contains(&format!("would remove fastsh hook from {}", path.display())));
+        }
+        assert!(antigravity_hooks_has_fastsh(&t3_hooks));
+        assert!(claude_settings_has_fastsh(&cc_settings));
+
+        run_install_with_opts(&homes, &src_exe, false, None, true, true).unwrap();
+        assert_eq!(read_json(&t3_hooks), t3_original);
+        assert_eq!(read_json(&cc_settings), cc_original);
+
+        let again = run_install_with_opts(&homes, &src_exe, false, None, true, true).unwrap();
+        assert!(!again.contains("Enforcement Hooks:"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn install_with_rules_backs_up_customized_rule_file() {
+        let (base, homes) = temp_homes("rule_backup");
+        let rules_dir = homes.user_profile.join(".claude").join("rules");
+        fs::create_dir_all(&rules_dir).unwrap();
+        let rule = rules_dir.join("fastsh.md");
+        let bak = rules_dir.join("fastsh.md.fastsh.bak");
+        fs::write(&rule, "# my own tweaks\n").unwrap();
+
+        let src_exe = std::env::current_exe().unwrap();
+        run_install_with_opts(&homes, &src_exe, false, None, true, true).unwrap();
+        assert_eq!(fs::read_to_string(&rule).unwrap(), AGENT_RULE_CONTENT);
+        assert_eq!(fs::read_to_string(&bak).unwrap(), "# my own tweaks\n");
+
+        fs::remove_file(&bak).unwrap();
+        run_install_with_opts(&homes, &src_exe, false, None, true, true).unwrap();
+        assert!(!bak.exists(), "unchanged rule file needs no backup");
 
         let _ = fs::remove_dir_all(&base);
     }
