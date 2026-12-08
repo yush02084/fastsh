@@ -269,10 +269,41 @@ fn rule_files(homes: &HomePaths, t3_dirs: &[PathBuf]) -> Vec<RuleTarget> {
     files
 }
 
+fn backup_customized_rule(path: &Path, current_bytes: &[u8]) -> Result<bool, String> {
+    let mut index = 0usize;
+    loop {
+        let mut bak = path.as_os_str().to_os_string();
+        if index == 0 {
+            bak.push(".fastsh.bak");
+        } else {
+            bak.push(format!(".fastsh.bak.{index}"));
+        }
+        let slot = PathBuf::from(bak);
+        if slot.exists() || slot.symlink_metadata().is_ok() {
+            if fs::read(&slot).is_ok_and(|bytes| bytes == current_bytes) {
+                return Ok(false);
+            }
+            index += 1;
+            continue;
+        }
+        fs::copy(path, &slot)
+            .map_err(|e| format!("backup failed ({}): {e}", slot.display()))?;
+        return Ok(true);
+    }
+}
+
 fn write_rule_file(path: &Path, content: &str) -> Result<bool, String> {
-    let customized =
-        path.is_file() && fs::read(path).map_or(true, |bytes| bytes != content.as_bytes());
-    let backed_up = customized && ensure_backup(path)?;
+    let backed_up = if path.is_file() {
+        let current_bytes =
+            fs::read(path).map_err(|e| format!("read error ({}): {e}", path.display()))?;
+        if current_bytes != content.as_bytes() {
+            backup_customized_rule(path, &current_bytes)?
+        } else {
+            false
+        }
+    } else {
+        false
+    };
     atomic_write_text(path, content)?;
     Ok(backed_up)
 }
@@ -308,10 +339,7 @@ struct CodeFence {
 
 impl CodeFence {
     fn parse(line: &str) -> Option<(Self, &str)> {
-        let body = line.trim_start_matches(' ');
-        if line.len() - body.len() > 3 {
-            return None;
-        }
+        let body = line.trim_start_matches([' ', '\t']);
         let marker = body.chars().next().filter(|c| matches!(c, '`' | '~'))?;
         let info = body.trim_start_matches(marker);
         let len = body.len() - info.len();
@@ -331,6 +359,11 @@ impl CodeFence {
     }
 }
 
+fn is_top_level_marker(content: &str, marker: &str) -> bool {
+    let without_spaces = content.trim_start_matches(' ');
+    content.len() - without_spaces.len() <= 3 && without_spaces.trim_end() == marker
+}
+
 fn managed_block_range(text: &str) -> Option<std::ops::Range<usize>> {
     let mut offset = 0;
     let mut nearest_open_offset = None;
@@ -343,9 +376,9 @@ fn managed_block_range(text: &str) -> Option<std::ops::Range<usize>> {
             }
         } else if let Some(fence) = CodeFence::opening(content) {
             open_fence = Some(fence);
-        } else if content.trim() == RULE_BLOCK_START {
+        } else if is_top_level_marker(content, RULE_BLOCK_START) {
             nearest_open_offset = Some(offset);
-        } else if content.trim() == RULE_BLOCK_END {
+        } else if is_top_level_marker(content, RULE_BLOCK_END) {
             if let Some(begin) = nearest_open_offset {
                 return Some(begin..offset + line.len());
             }
@@ -2497,6 +2530,9 @@ mod tests {
             "```md\n<!-- fastsh:start -->\nexample\n<!-- fastsh:end -->\n```\n",
             "\u{FEFF}~~~\r\n<!-- fastsh:start -->\r\n<!-- fastsh:end -->\r\n~~~  \r\n",
             "   ````\n```\n~~~~\n<!-- fastsh:start -->\n<!-- fastsh:end -->\n````\n",
+            " - list item\n    ```md\n    <!-- fastsh:start -->\n    <!-- fastsh:end -->\n    ```\n",
+            "    <!-- fastsh:start -->\n    <!-- fastsh:end -->\n",
+            "\t<!-- fastsh:start -->\n\t<!-- fastsh:end -->\n",
         ] {
             fs::write(&path, original).unwrap();
             upsert_managed_block(&path, "body").unwrap();
@@ -2575,6 +2611,7 @@ mod tests {
         fs::create_dir_all(&rules_dir).unwrap();
         let rule = rules_dir.join("fastsh.md");
         let bak = rules_dir.join("fastsh.md.fastsh.bak");
+        let bak1 = rules_dir.join("fastsh.md.fastsh.bak.1");
         fs::write(&rule, "# my own tweaks\n").unwrap();
 
         let src_exe = std::env::current_exe().unwrap();
@@ -2582,7 +2619,18 @@ mod tests {
         assert_eq!(fs::read_to_string(&rule).unwrap(), AGENT_RULE_CONTENT);
         assert_eq!(fs::read_to_string(&bak).unwrap(), "# my own tweaks\n");
 
+        fs::write(&rule, "# second edit\n").unwrap();
+        run_install_with_opts(&homes, &src_exe, false, None, true, true).unwrap();
+        assert_eq!(fs::read_to_string(&rule).unwrap(), AGENT_RULE_CONTENT);
+        assert_eq!(fs::read_to_string(&bak).unwrap(), "# my own tweaks\n");
+        assert_eq!(fs::read_to_string(&bak1).unwrap(), "# second edit\n");
+
+        fs::write(&rule, "# second edit\n").unwrap();
+        run_install_with_opts(&homes, &src_exe, false, None, true, true).unwrap();
+        assert!(!rules_dir.join("fastsh.md.fastsh.bak.2").exists());
+
         fs::remove_file(&bak).unwrap();
+        fs::remove_file(&bak1).unwrap();
         run_install_with_opts(&homes, &src_exe, false, None, true, true).unwrap();
         assert!(!bak.exists(), "unchanged rule file needs no backup");
 

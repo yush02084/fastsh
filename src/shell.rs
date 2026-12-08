@@ -3152,7 +3152,7 @@ fn run_search_sync(
                     abs_path: path.to_path_buf(),
                     rel_path: format_path_display(&base_root, path),
                     file_name: path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string(),
-                    ext_lower: if is_f {
+                    ext_lower: if is_f || is_l {
                         path.extension()
                             .and_then(|e| e.to_str())
                             .map(|e| e.to_ascii_lowercase())
@@ -3773,7 +3773,7 @@ fn run_rg_counts(
                         abs_path: p.to_path_buf(),
                         rel_path: rel.clone(),
                         file_name: e.file_name().to_string_lossy().into_owned(),
-                        ext_lower: if is_f {
+                        ext_lower: if is_f || is_l {
                             p.extension().and_then(|x| x.to_str()).map(|x| x.to_ascii_lowercase()).unwrap_or_default()
                         } else {
                             String::new()
@@ -3974,7 +3974,7 @@ fn run_rg_files(
                         abs_path: e.path().to_path_buf(),
                         rel_path: format_path_display(&base_root, e.path()),
                         file_name: e.file_name().to_string_lossy().into_owned(),
-                        ext_lower: if is_f {
+                        ext_lower: if is_f || is_l {
                             e.path().extension().and_then(|x| x.to_str()).map(|x| x.to_ascii_lowercase()).unwrap_or_default()
                         } else {
                             String::new()
@@ -4424,7 +4424,7 @@ fn run_fd_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> Result<(i32, Strin
                     abs_path: path.to_path_buf(),
                     rel_path: format_path_display(&base_root, path),
                     file_name: file_name.to_string(),
-                    ext_lower: if is_f { ext.clone() } else { String::new() },
+                    ext_lower: if is_f || is_l { ext.clone() } else { String::new() },
                     is_dir: is_d,
                     is_file: is_f,
                     is_symlink: is_l,
@@ -8918,6 +8918,10 @@ mod tests {
             let fd_links = run_command("fd -t l .", Some(&cwd), None).await.unwrap();
             assert_eq!(fd_links.exit_code, 0, "stderr: {}", fd_links.stderr);
             assert!(fd_links.stdout.contains("lib_link.rs"), "fd -t l: {}", fd_links.stdout);
+
+            let fd_link_ext = run_command("fd -t l -e rs .", Some(&cwd), None).await.unwrap();
+            assert_eq!(fd_link_ext.exit_code, 0, "stderr: {}", fd_link_ext.stderr);
+            assert!(fd_link_ext.stdout.contains("lib_link.rs"), "fd -t l -e rs: {}", fd_link_ext.stdout);
         }
 
         workspace_cache::global().unwatch_root(&base);

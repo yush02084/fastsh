@@ -1411,7 +1411,7 @@ pub(crate) fn run_outline_sync(
                         if is_f { files.push((p.clone(), OutlineReadMode::VerifyMtime)); }
                         if ticket.is_some() && (is_f || ((is_d || is_l) && depth > 0)) {
                             tree_entries.push(workspace_cache::CachedFileEntry { abs_path: p.clone(), rel_path: format_path_display(&full, &p), file_name: p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string(),
-                                ext_lower: if is_f { p.extension().and_then(|x| x.to_str()).map(|x| x.to_ascii_lowercase()).unwrap_or_default() } else { String::new() }, is_dir: is_d, is_file: is_f, is_symlink: is_l });
+                                ext_lower: if is_f || is_l { p.extension().and_then(|x| x.to_str()).map(|x| x.to_ascii_lowercase()).unwrap_or_default() } else { String::new() }, is_dir: is_d, is_file: is_f, is_symlink: is_l });
                         }
                     }
                 }
