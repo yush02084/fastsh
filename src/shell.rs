@@ -1069,6 +1069,7 @@ fn build_custom_commands(
     map.insert("realpath".to_string(), Rc::new(PathUtilCommand { ctx: ctx.clone(), kind: PathUtilKind::Realpath }));
     map.insert("touch".to_string(), Rc::new(TouchCommand { ctx: ctx.clone() }));
     map.insert("printf".to_string(), Rc::new(PrintfCommand { stats: ctx.stats.clone() }));
+    map.insert("echo".to_string(), Rc::new(EchoCommand { stats: ctx.stats.clone() }));
     map.insert("which".to_string(), Rc::new(WhichCommand { stats: ctx.stats.clone() }));
     map.insert("env".to_string(), Rc::new(EnvCommand { ctx: ctx.clone() }));
     map.insert("fold".to_string(), Rc::new(FoldCommand { ctx: ctx.clone() }));
@@ -1114,6 +1115,119 @@ fn build_custom_commands(
         }
     }
     map
+}
+
+struct EchoCommand {
+    stats: Arc<ExecStats>,
+}
+
+impl ShellCommand for EchoCommand {
+    fn execute(&self, mut context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+        self.stats.used_builtin.store(true, Ordering::Relaxed);
+        let args = arg_strings(&context.args);
+        let out = run_echo_sync(&args);
+        if !out.is_empty() {
+            let _ = context.stdout.write_all(out.as_bytes());
+        }
+        Box::pin(futures::future::ready(ExecuteResult::from_exit_code(0)))
+    }
+}
+
+fn run_echo_sync(args: &[String]) -> String {
+    let mut trailing_newline = true;
+    let mut interpret_escapes = false;
+    let mut start_idx = 0usize;
+    for arg in args {
+        if arg.starts_with('-')
+            && arg.len() > 1
+            && arg[1..].bytes().all(|b| matches!(b, b'n' | b'e' | b'E'))
+        {
+            for b in arg[1..].bytes() {
+                match b {
+                    b'n' => trailing_newline = false,
+                    b'e' => interpret_escapes = true,
+                    b'E' => interpret_escapes = false,
+                    _ => {}
+                }
+            }
+            start_idx += 1;
+        } else {
+            break;
+        }
+    }
+
+    let joined = args[start_idx..].join(" ");
+    if !interpret_escapes {
+        let mut out = joined;
+        if trailing_newline {
+            out.push('\n');
+        }
+        return out;
+    }
+
+    let mut out = String::with_capacity(joined.len() + 1);
+    let mut chars = joined.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('\\') => out.push('\\'),
+            Some('a') => out.push('\x07'),
+            Some('b') => out.push('\x08'),
+            Some('c') => return out,
+            Some('e') | Some('E') => out.push('\x1b'),
+            Some('f') => out.push('\x0c'),
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
+            Some('v') => out.push('\x0b'),
+            Some('0') => {
+                let mut val = 0u32;
+                for _ in 0..3 {
+                    if let Some(&d @ '0'..='7') = chars.peek() {
+                        chars.next();
+                        val = val * 8 + (d as u8 - b'0') as u32;
+                    } else {
+                        break;
+                    }
+                }
+                if let Some(c) = char::from_u32(val & 0xff) {
+                    out.push(c);
+                }
+            }
+            Some('x') => {
+                let mut val = 0u32;
+                let mut count = 0usize;
+                for _ in 0..2 {
+                    if let Some(digit) = chars.peek().and_then(|c| c.to_digit(16)) {
+                        chars.next();
+                        val = val * 16 + digit;
+                        count += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if count > 0 {
+                    if let Some(c) = char::from_u32(val) {
+                        out.push(c);
+                    }
+                } else {
+                    out.push_str("\\x");
+                }
+            }
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    if trailing_newline {
+        out.push('\n');
+    }
+    out
 }
 
 struct WindowsUnsetCommand {
@@ -1682,7 +1796,7 @@ fn try_direct_builtin(
 ) -> Option<RunOutput> {
     let (name, args) = literal_simple_command(list)?;
     let lower = name.to_ascii_lowercase();
-    // deno looks up echo/pwd/true/false/: case-sensitively. Unknown pwd flags stay there.
+    // deno は echo/pwd/true/false/: を大文字小文字区別で扱う。フラグ付き pwd は deno 側へフォールバックする。
     if !is_fast_builtin(&lower)
         || (matches!(lower.as_str(), "echo" | "true" | "false" | ":" | "pwd") && name != lower)
         || (lower == "pwd" && args.iter().any(|a| a.starts_with('-')))
@@ -2303,10 +2417,23 @@ fn is_default_noise_dir(name: &str) -> bool {
     )
 }
 
-fn root_has_gitignore(roots: &[PathBuf]) -> bool {
+pub(crate) fn root_has_gitignore(roots: &[PathBuf]) -> bool {
     roots.iter().any(|r| {
         r.join(".gitignore").is_file() || r.join(".git").exists() || r.join(".ignore").is_file()
     })
+}
+
+pub(crate) fn count_skipped_root_entries(root: &Path, apply_default_noise: bool) -> usize {
+    let mut hidden_root_count = 0usize;
+    if let Ok(rd) = fs::read_dir(root) {
+        for ent in rd.flatten() {
+            let n = ent.file_name().to_string_lossy().into_owned();
+            if n.starts_with('.') || (apply_default_noise && is_default_noise_dir(&n)) {
+                hidden_root_count += 1;
+            }
+        }
+    }
+    hidden_root_count
 }
 
 fn emit_skipped_hint(stats: &ExecStats, skipped: usize, flag_hint: &str) {
@@ -2489,6 +2616,67 @@ fn search_slice_matches(
     Ok((count, out))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BinarySearchMode {
+    /// `-a` / `--text`: バイナリファイルもテキストとして検索する。
+    Text,
+    /// デフォルト: ディレクトリ走査およびキャッシュ検索では NUL 検出で打ち切る。
+    QuitOnBinary,
+}
+
+impl BinarySearchMode {
+    fn binary_detection(self) -> BinaryDetection {
+        match self {
+            Self::Text => BinaryDetection::none(),
+            Self::QuitOnBinary => BinaryDetection::quit(b'\x00'),
+        }
+    }
+
+    fn is_text(self) -> bool {
+        matches!(self, Self::Text)
+    }
+}
+
+fn build_rg_searcher(
+    binary_mode: BinarySearchMode,
+    invert_match: bool,
+    before_ctx: usize,
+    after_ctx: usize,
+    max_count: Option<u64>,
+) -> grep_searcher::Searcher {
+    SearcherBuilder::new()
+        .binary_detection(binary_mode.binary_detection())
+        .line_terminator(grep_matcher::LineTerminator::crlf())
+        .line_number(true)
+        .invert_match(invert_match)
+        .before_context(before_ctx)
+        .after_context(after_ctx)
+        .max_matches(max_count)
+        .build()
+}
+
+fn first_nul_offset_in_slice(bytes: &[u8]) -> Option<u64> {
+    memchr::memchr(0, bytes).map(|idx| idx as u64)
+}
+
+fn first_nul_offset_in_file(path: &Path) -> Option<u64> {
+    let mut file = File::open(path).ok()?;
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut offset = 0u64;
+    loop {
+        let n = match file.read(&mut buf) {
+            Ok(0) => return None,
+            Ok(n) => n,
+            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        };
+        if let Some(pos) = memchr::memchr(0, &buf[..n]) {
+            return Some(offset + pos as u64);
+        }
+        offset += n as u64;
+    }
+}
+
 fn run_search_sync(
     is_rg: bool,
     args: &[String],
@@ -2513,6 +2701,7 @@ fn run_search_sync(
     let mut only_matching = false;
     let mut hidden = !is_rg;
     let mut no_ignore = !is_rg;
+    let mut binary_mode = BinarySearchMode::QuitOnBinary;
     let mut force_heading: Option<bool> = None;
     let mut max_count: Option<u64> = None;
     let mut max_depth: Option<usize> = None;
@@ -2557,8 +2746,9 @@ fn run_search_sync(
                         i += 1;
                     }
                 }
+                "--text" => binary_mode = BinarySearchMode::Text,
                 "--recursive" | "--extended-regexp" | "--no-heading" | "--heading" | "--column"
-                | "--stats" | "--color" | "--text" | "--case-sensitive" => {}
+                | "--stats" | "--color" | "--case-sensitive" => {}
                 s if s.starts_with("--color=") || s.starts_with("--sort=") => {}
                 "--glob" => {
                     i += 1;
@@ -2640,7 +2830,8 @@ fn run_search_sync(
                     }
                     '.' => hidden = true,
                     'u' => no_ignore = true,
-                    'r' | 'R' | 'E' | 'a' => {}
+                    'a' => binary_mode = BinarySearchMode::Text,
+                    'r' | 'R' | 'E' => {}
                     'g' => {
                         let val = take_short_val(&chars, j, args, &mut i, cmd_name, "-g")?;
                         push_glob(&mut globs, &val)?;
@@ -2741,6 +2932,7 @@ fn run_search_sync(
             &types,
             has_stdin,
             stdin,
+            binary_mode,
         );
     }
 
@@ -2769,10 +2961,7 @@ fn run_search_sync(
             .pipe_to(&mut buf)
             .map_err(|e| (2, format!("{cmd_name}: stdin read error: {e}")))?;
         let line_nums = show_line_numbers.unwrap_or(false);
-        let mut searcher = SearcherBuilder::new()
-            .binary_detection(BinaryDetection::quit(b'\x00')).line_terminator(grep_matcher::LineTerminator::crlf())
-            .line_number(true).invert_match(invert_match).before_context(before_ctx)
-            .after_context(after_ctx).max_matches(max_count).build();
+        let mut searcher = build_rg_searcher(binary_mode, invert_match, before_ctx, after_ctx, max_count);
         let (match_count, mut out) = search_slice_matches(
             &mut searcher,
             &matcher,
@@ -2824,6 +3013,7 @@ fn run_search_sync(
                 before_ctx,
                 after_ctx,
                 max_count,
+                binary_mode,
             );
         }
     }
@@ -2849,6 +3039,7 @@ fn run_search_sync(
     let types = Arc::new(types);
     let cwd_owned = cwd.to_path_buf();
     let base_root = roots.first().cloned().unwrap_or_else(|| cwd.to_path_buf());
+    let has_path_args = !path_args.is_empty();
 
     struct FlushSearch {
         local: Vec<(String, String)>,
@@ -2908,15 +3099,8 @@ fn run_search_sync(
             shared_bytes: collected_bytes,
             shared_errs: errors,
         };
-        let mut searcher = SearcherBuilder::new()
-            .binary_detection(BinaryDetection::quit(b'\x00'))
-            .line_terminator(grep_matcher::LineTerminator::crlf())
-            .line_number(true)
-            .invert_match(invert_match)
-            .before_context(before_ctx)
-            .after_context(after_ctx)
-            .max_matches(max_count)
-            .build();
+        let mut searcher = build_rg_searcher(binary_mode, invert_match, before_ctx, after_ctx, max_count);
+        let mut text_searcher: Option<grep_searcher::Searcher> = None;
 
         Box::new(move |entry| {
             if quiet && found_any.load(Ordering::Relaxed) {
@@ -2961,22 +3145,6 @@ fn run_search_sync(
                 return WalkState::Continue;
             }
 
-            let mut file_out = String::new();
-            let prefix_opt = if show_prefix { Some(display.as_str()) } else { None };
-            let mut sink = SearchSink {
-                matcher: &matcher,
-                prefix_name: prefix_opt,
-                invert_match,
-                only_matching,
-                quiet,
-                count_only,
-                files_with_matches,
-                line_nums,
-                out: &mut file_out,
-                count: 0,
-                found_any: Some(&found_any),
-            };
-
             let small_meta = if record_tree && !quiet {
                 fs::File::open(path)
                     .ok()
@@ -2995,8 +3163,49 @@ fn run_search_sync(
                 None
             };
 
+            let is_explicit_file = entry.depth() == 0 && is_f && has_path_args;
+            let nul_off = if !binary_mode.is_text() && is_explicit_file {
+                if let Some((_, _, ref arc_bytes)) = small_meta {
+                    first_nul_offset_in_slice(arc_bytes)
+                } else {
+                    first_nul_offset_in_file(path)
+                }
+            } else {
+                None
+            };
+
+            let mut file_out = String::new();
+            let prefix_opt = if show_prefix { Some(display.as_str()) } else { None };
+            let mut sink = SearchSink {
+                matcher: &matcher,
+                prefix_name: prefix_opt,
+                invert_match,
+                only_matching,
+                quiet: quiet || (nul_off.is_some() && !files_with_matches && !count_only),
+                count_only,
+                files_with_matches,
+                line_nums,
+                out: &mut file_out,
+                count: 0,
+                found_any: Some(&found_any),
+            };
+
+            let active_searcher = if nul_off.is_some() {
+                text_searcher.get_or_insert_with(|| {
+                    build_rg_searcher(
+                        BinarySearchMode::Text,
+                        invert_match,
+                        before_ctx,
+                        after_ctx,
+                        max_count,
+                    )
+                })
+            } else {
+                &mut searcher
+            };
+
             let search_res = if let Some((sz, mt, arc_bytes)) = small_meta {
-                let res = searcher.search_slice(&matcher, &arc_bytes, &mut sink);
+                let res = active_searcher.search_slice(&matcher, &arc_bytes, &mut sink);
                 if flush.local_bytes_total < 8 * 1024 * 1024
                     && memchr::memchr(0, &arc_bytes[..arc_bytes.len().min(8192)]).is_none()
                 {
@@ -3005,7 +3214,7 @@ fn run_search_sync(
                 }
                 res
             } else {
-                searcher.search_path(&matcher, path, &mut sink)
+                active_searcher.search_path(&matcher, path, &mut sink)
             };
             let count = sink.count;
 
@@ -3023,6 +3232,14 @@ fn run_search_sync(
                     } else {
                         format!("{count}\n")
                     };
+                } else if let Some(off) = nul_off {
+                    if !quiet {
+                        file_out = if show_prefix {
+                            format!("{display}: binary file matches (found \"\\0\" byte around offset {off})\n")
+                        } else {
+                            format!("binary file matches (found \"\\0\" byte around offset {off})\n")
+                        };
+                    }
                 }
                 if !file_out.is_empty() {
                     flush.local.push((display, file_out));
@@ -3072,7 +3289,7 @@ fn run_search_sync(
     Ok((code, out, err_out))
 }
 
-fn build_walk(
+pub(crate) fn build_walk(
     roots: &[PathBuf],
     standard_filters: bool,
     hidden: bool,
@@ -3126,6 +3343,7 @@ fn search_cached_tree(
     before_ctx: usize,
     after_ctx: usize,
     max_count: Option<u64>,
+    binary_mode: BinarySearchMode,
 ) -> Result<(i32, String, String), (i32, String)> {
     let cache = workspace_cache::global();
     if entries.is_empty() {
@@ -3143,15 +3361,7 @@ fn search_cached_tree(
             let shard_results_ref = &shard_results;
             s.spawn(move || {
                 let mut local = Vec::new();
-                let mut searcher = SearcherBuilder::new()
-                    .binary_detection(BinaryDetection::quit(b'\x00'))
-                    .line_terminator(grep_matcher::LineTerminator::crlf())
-                    .line_number(true)
-                    .invert_match(invert_match)
-                    .before_context(before_ctx)
-                    .after_context(after_ctx)
-                    .max_matches(max_count)
-                    .build();
+                let mut searcher = build_rg_searcher(binary_mode, invert_match, before_ctx, after_ctx, max_count);
                 for e in chunk {
                     if quiet && found_any_ref.load(Ordering::Relaxed) {
                         break;
@@ -3285,6 +3495,7 @@ fn run_rg_counts(
     types: &[String],
     has_stdin: bool,
     stdin: &mut ShellPipeReader,
+    binary_mode: BinarySearchMode,
 ) -> Result<(i32, String, String), (i32, String)> {
     let mut counts = vec![0usize; patterns.len()];
     let all_lower = !patterns.iter().any(|p| p.chars().any(|c| c.is_uppercase()));
@@ -3398,7 +3609,7 @@ fn run_rg_counts(
                                 continue;
                             }
                             if let Some(bytes) = cache.get_cached_bytes(&e.abs_path) {
-                                if memchr::memchr(0, &bytes[..bytes.len().min(8192)]).is_some() {
+                                if !binary_mode.is_text() && memchr::memchr(0, &bytes[..bytes.len().min(8192)]).is_some() {
                                     continue;
                                 }
                                 for line in bytes.split(|&b| b == b'\n') {
@@ -3411,7 +3622,7 @@ fn run_rg_counts(
                                     let Ok(bytes) = cache.read_file_for_watched_walk(&e.abs_path) else {
                                         continue;
                                     };
-                                    if memchr::memchr(0, &bytes[..bytes.len().min(8192)]).is_some() {
+                                    if !binary_mode.is_text() && memchr::memchr(0, &bytes[..bytes.len().min(8192)]).is_some() {
                                         continue;
                                     }
                                     for line in bytes.split(|&b| b == b'\n') {
@@ -3426,7 +3637,9 @@ fn run_rg_counts(
                                     while rdr.read_until(b'\n', &mut line_buf).unwrap_or(0) > 0 {
                                         if !checked_bin {
                                             checked_bin = true;
-                                            if memchr::memchr(0, &line_buf[..line_buf.len().min(8192)]).is_some() {
+                                            if !binary_mode.is_text()
+                                                && memchr::memchr(0, &line_buf[..line_buf.len().min(8192)]).is_some()
+                                            {
                                                 break;
                                             }
                                         }
@@ -3579,13 +3792,16 @@ fn run_rg_counts(
                     if f.read_to_end(&mut bytes).is_err() {
                         return WalkState::Continue;
                     }
-                    if memchr::memchr(0, &bytes[..bytes.len().min(8192)]).is_some() {
+                    if !binary_mode.is_text() && memchr::memchr(0, &bytes[..bytes.len().min(8192)]).is_some() {
                         return WalkState::Continue;
                     }
                     for line in bytes.split(|&b| b == b'\n') {
                         count_slice_fn(line, &mut flush.local, &mut seen);
                     }
-                    if record_tree && flush.local_bytes_total < 8 * 1024 * 1024 {
+                    if record_tree
+                        && flush.local_bytes_total < 8 * 1024 * 1024
+                        && memchr::memchr(0, &bytes[..bytes.len().min(8192)]).is_none()
+                    {
                         flush.local_bytes_total += bytes.len();
                         flush.local_bytes.push((p.to_path_buf(), sz, mt, Arc::new(bytes)));
                     }
@@ -3596,7 +3812,9 @@ fn run_rg_counts(
                     while rdr.read_until(b'\n', &mut line_buf).unwrap_or(0) > 0 {
                         if !checked_bin {
                             checked_bin = true;
-                            if memchr::memchr(0, &line_buf[..line_buf.len().min(8192)]).is_some() {
+                            if !binary_mode.is_text()
+                                && memchr::memchr(0, &line_buf[..line_buf.len().min(8192)]).is_some()
+                            {
                                 break;
                             }
                         }
@@ -4229,16 +4447,7 @@ fn run_fd_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> Result<(i32, Strin
 
     // Quick root check for skipped hidden/ignored notice when !hidden && !no_ignore
     let skipped_note = if !hidden && !no_ignore && roots.len() == 1 && roots[0].is_dir() {
-        let mut hidden_root_count = 0usize;
-        if let Ok(rd) = fs::read_dir(&roots[0]) {
-            for ent in rd.flatten() {
-                let n = ent.file_name().to_string_lossy().into_owned();
-                if n.starts_with('.') || (apply_default_noise && is_default_noise_dir(&n)) {
-                    hidden_root_count += 1;
-                }
-            }
-        }
-        hidden_root_count
+        count_skipped_root_entries(&roots[0], apply_default_noise)
     } else {
         0
     };
@@ -7276,9 +7485,7 @@ pub(crate) fn dispatch_subcommand(
     let lower = cmd_name.to_ascii_lowercase();
     match lower.as_str() {
         "echo" => {
-            let mut s = args.join(" ");
-            s.push('\n');
-            return (0, s, String::new(), false);
+            return (0, run_echo_sync(args), String::new(), false);
         }
         "true" | ":" => return (0, String::new(), String::new(), false),
         "false" => return (1, String::new(), String::new(), false),
@@ -8496,6 +8703,142 @@ mod tests {
         let b_res = batch.results[1].as_ref().unwrap();
         assert_eq!(b_res.exit_code, 1);
         assert!(b_res.stderr.contains("collides with"), "{}", b_res.stderr);
+    }
+
+    #[tokio::test]
+    async fn rg_binary_and_text_flag_match_ripgrep_matrix() {
+        let base = std::env::temp_dir().join(format!("fastsh_issue8_bin_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        fs::write(base.join("bin.dat"), b"header\x00\x01\x02\nneedle text here\n").unwrap();
+        let cwd = base.to_string_lossy().into_owned();
+
+        // 1. -a / --text はバイナリファイルも通常テキスト行として出力する
+        let rg_a = run_command("rg -a needle bin.dat", Some(&cwd), None).await.unwrap();
+        assert_eq!(rg_a.exit_code, 0, "stderr: {}", rg_a.stderr);
+        assert_eq!(rg_a.stdout.trim_end(), "2:needle text here");
+
+        let rg_text = run_command("rg --text needle bin.dat", Some(&cwd), None).await.unwrap();
+        assert_eq!(rg_text.exit_code, 0, "stderr: {}", rg_text.stderr);
+        assert_eq!(rg_text.stdout.trim_end(), "2:needle text here");
+
+        // 2. 明示指定バイナリファイル（フラグなし）は生バイトを出さず NUL オフセット通知を出す
+        let rg_explicit = run_command("rg needle bin.dat", Some(&cwd), None).await.unwrap();
+        assert_eq!(rg_explicit.exit_code, 0, "stderr: {}", rg_explicit.stderr);
+        assert_eq!(
+            rg_explicit.stdout.trim_end(),
+            "binary file matches (found \"\\0\" byte around offset 6)"
+        );
+
+        let rg_explicit_miss = run_command("rg nonexistent_pattern bin.dat", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(rg_explicit_miss.exit_code, 1);
+        assert!(rg_explicit_miss.stdout.is_empty());
+
+        let rg_explicit_l = run_command("rg -l needle bin.dat", Some(&cwd), None).await.unwrap();
+        assert_eq!(rg_explicit_l.exit_code, 0);
+        assert_eq!(rg_explicit_l.stdout.trim_end(), "bin.dat");
+
+        let rg_explicit_c = run_command("rg -c needle bin.dat", Some(&cwd), None).await.unwrap();
+        assert_eq!(rg_explicit_c.exit_code, 0);
+        assert_eq!(rg_explicit_c.stdout.trim_end(), "1");
+
+        // 3. ディレクトリ走査（未キャッシュ・キャッシュ済み両方）でフラグなしはバイナリをスキップする
+        let rg_dir = run_command("rg needle .", Some(&cwd), None).await.unwrap();
+        assert_eq!(rg_dir.exit_code, 1);
+        assert!(rg_dir.stdout.is_empty());
+
+        let rg_dir_cached = run_command("rg needle .", Some(&cwd), None).await.unwrap();
+        assert_eq!(rg_dir_cached.exit_code, 1);
+        assert!(rg_dir_cached.stdout.is_empty());
+
+        let rg_dir_text = run_command("rg -a needle .", Some(&cwd), None).await.unwrap();
+        assert_eq!(rg_dir_text.exit_code, 0, "stderr: {}", rg_dir_text.stderr);
+        assert!(rg_dir_text.stdout.contains("needle text here"), "stdout: {}", rg_dir_text.stdout);
+
+        // 4. rg --counts -a は明示ファイル・キャッシュ済みディレクトリの双方でカウントする
+        let counts_file = run_command("rg --counts -a needle bin.dat", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(counts_file.exit_code, 0, "stderr: {}", counts_file.stderr);
+        assert_eq!(counts_file.stdout.trim_end(), "needle\t1");
+
+        let counts_dir = run_command("rg --counts -a needle .", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(counts_dir.exit_code, 0, "stderr: {}", counts_dir.stderr);
+        assert_eq!(counts_dir.stdout.trim_end(), "needle\t1");
+
+        // 5. 標準入力でも -a が NUL を含む入力を検索できる
+        let stdin_quit = run_command("printf 'header\\0\\nneedle\\n' | rg needle", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(stdin_quit.exit_code, 1);
+        assert!(stdin_quit.stdout.is_empty());
+
+        let stdin_text = run_command("printf 'header\\0\\nneedle\\n' | rg -a needle", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(stdin_text.exit_code, 0, "stderr: {}", stdin_text.stderr);
+        assert_eq!(stdin_text.stdout.trim_end(), "needle");
+
+        workspace_cache::global().unwatch_root(&base);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn echo_supports_flags_in_direct_and_pipeline_paths() {
+        let no_nl = run_command("echo -n hello", None, None).await.unwrap();
+        assert_eq!(no_nl.exit_code, 0, "stderr: {}", no_nl.stderr);
+        assert_eq!(no_nl.stdout, "hello");
+
+        let piped = run_command("echo -n hello | wc -c", None, None).await.unwrap();
+        assert_eq!(piped.exit_code, 0, "stderr: {}", piped.stderr);
+        assert_eq!(piped.stdout.trim(), "5");
+
+        let escapes = run_command(r#"echo -ne "a\tb""#, None, None).await.unwrap();
+        assert_eq!(escapes.exit_code, 0, "stderr: {}", escapes.stderr);
+        assert_eq!(escapes.stdout, "a\tb");
+
+        let trailing_flag = run_command("echo hello -n", None, None).await.unwrap();
+        assert_eq!(trailing_flag.exit_code, 0, "stderr: {}", trailing_flag.stderr);
+        assert_eq!(trailing_flag.stdout, "hello -n\n");
+
+        let plain = run_command("echo ok", None, None).await.unwrap();
+        assert_eq!(plain.exit_code, 0, "stderr: {}", plain.stderr);
+        assert_eq!(plain.stdout.replace("\r\n", "\n"), "ok\n");
+    }
+
+    #[tokio::test]
+    async fn outline_does_not_poison_shared_tree_cache_with_noise_dirs() {
+        let base = std::env::temp_dir().join(format!("fastsh_outline_cache_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("src")).unwrap();
+        fs::create_dir_all(base.join("node_modules/pkg")).unwrap();
+        fs::write(base.join("src/lib.rs"), "pub fn hello() {}\n").unwrap();
+        fs::write(base.join("node_modules/pkg/noise.js"), "export function noise() {}\n").unwrap();
+        let cwd = base.to_string_lossy().into_owned();
+
+        let outline_res = run_command("outline .", Some(&cwd), None).await.unwrap();
+        assert_eq!(outline_res.exit_code, 0, "stderr: {}", outline_res.stderr);
+        assert!(outline_res.stdout.contains("src/lib.rs:1: pub fn hello()"), "out: {}", outline_res.stdout);
+        assert!(!outline_res.stdout.contains("node_modules"), "out: {}", outline_res.stdout);
+        assert!(!outline_res.stdout.contains("noise"), "out: {}", outline_res.stdout);
+
+        let fd_res = run_command("fd .", Some(&cwd), None).await.unwrap();
+        assert_eq!(fd_res.exit_code, 0, "stderr: {}", fd_res.stderr);
+        assert!(fd_res.stdout.contains("src/lib.rs"), "fd: {}", fd_res.stdout);
+        assert!(!fd_res.stdout.contains("node_modules"), "fd: {}", fd_res.stdout);
+        assert!(!fd_res.stdout.contains("noise.js"), "fd: {}", fd_res.stdout);
+        assert!(
+            fd_res.hint.as_deref().unwrap_or("").contains("-HI"),
+            "fd hint should reflect skipped noise dir: {:?}",
+            fd_res.hint
+        );
+
+        workspace_cache::global().unwatch_root(&base);
+        let _ = fs::remove_dir_all(&base);
     }
 }
 

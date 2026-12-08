@@ -8,7 +8,6 @@ use futures::future::LocalBoxFuture;
 use futures::FutureExt;
 use grep_matcher::Matcher;
 use grep_regex::RegexMatcherBuilder;
-use ignore::WalkBuilder;
 use serde_json::{Map, Number, Value};
 
 use crate::shell::{arg_strings, format_path_display, check_path_within_root_access, ExecCtx, PathAccess};
@@ -1385,8 +1384,20 @@ pub(crate) fn run_outline_sync(
                 }
             } else {
                 let ticket = cache.begin_watched_walk(&full);
+                let apply_default_noise = !crate::shell::root_has_gitignore(std::slice::from_ref(&full));
                 let mut tree_entries = Vec::new();
-                for e in WalkBuilder::new(&full).require_git(false).threads(4).build().flatten() {
+                for e in crate::shell::build_walk(
+                    std::slice::from_ref(&full),
+                    true,
+                    false,
+                    false,
+                    None,
+                    apply_default_noise,
+                    4,
+                )
+                .build()
+                .flatten()
+                {
                     let (ft, depth) = (e.file_type(), e.depth());
                     let (is_f, is_d, is_l) = (ft.is_some_and(|t| t.is_file()), ft.is_some_and(|t| t.is_dir()), ft.is_some_and(|t| t.is_symlink()));
                     let p = e.into_path();
@@ -1398,7 +1409,10 @@ pub(crate) fn run_outline_sync(
                         }
                     }
                 }
-                if ticket.is_some() { cache.put_tree(&full, false, false, None, tree_entries, 0, ticket); }
+                if ticket.is_some() {
+                    let skipped_note = crate::shell::count_skipped_root_entries(&full, apply_default_noise);
+                    cache.put_tree(&full, false, false, None, tree_entries, skipped_note, ticket);
+                }
             }
         } else {
             return (1, String::new(), format!("outline: {t}: not found\n"));
