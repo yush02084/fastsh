@@ -20,7 +20,7 @@
 
 Restart your client (or reload MCP servers), then run `fastsh doctor`.
 
-- **Enforced by `--with-rules`:** Writes `always_on` rules for Antigravity and Claude Code plus `PreToolUse` hooks (`hooks.json` / `settings.json`) calling `fastsh hook <antigravity|claude-code>` to prevent silent PowerShell/Bash fallbacks. Hooks fail open (`ask` / `{}`) on missing binary, daemons, `FASTSH_DISABLE_HOOK=1`, or commands containing `# allow-shell`.
+- **Installed by `--with-rules`:** Writes hybrid usage rules (prefer `fastsh`, keep the native shell for shell features) for Antigravity (including each T3 Code instance), Claude Code, and Codex CLI (a `<!-- fastsh:start -->` block in `~/.codex/AGENTS.md`) plus `PreToolUse` hooks (`hooks.json` / `settings.json`) calling `fastsh hook <antigravity|claude-code>`. The hooks block native shell calls, so add `--no-hooks` to keep the setup hybrid. Hooks fail open (`ask` / `{}`) on missing binary, daemons, `FASTSH_DISABLE_HOOK=1`, or commands containing `# allow-shell`.
 - **Clean uninstall:** Removes `fastsh` MCP entries, installed rules, `fastsh` hook entries, and the Start Menu shortcut (`%APPDATA%\Microsoft\Windows\Start Menu\Programs\fastsh.lnk`):
   ```powershell
   fastsh uninstall
@@ -52,6 +52,7 @@ Print `<FASTSH_EXE>` first (`$env:LOCALAPPDATA\fastsh\fastsh.exe` — clients do
 | Client | MCP Config | Rule Placement |
 | --- | --- | --- |
 | **Antigravity** | `%USERPROFILE%\.gemini\config\mcp_config.json` / `.gemini\antigravity\mcp_config.json` | `%USERPROFILE%\.gemini\config\rules\fastsh.md` |
+| **T3 Code (Antigravity)** | `%USERPROFILE%\.t3\userdata\providers\antigravity\<instance>\config\mcp_config.json` | `...\<instance>\config\rules\fastsh.md` |
 | **Claude Code** | `%USERPROFILE%\.claude.json` (`claude mcp add fastsh -- "<FASTSH_EXE>" mcp`) | `%USERPROFILE%\.claude\rules\fastsh.md` or `CLAUDE.md` |
 | **Claude Desktop** | `%APPDATA%\Claude\claude_desktop_config.json` | Project / Custom Instructions |
 | **Cursor** | `%USERPROFILE%\.cursor\mcp.json` or `.cursor/mcp.json` | `.cursor/rules/fastsh.mdc` or `AGENTS.md` |

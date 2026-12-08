@@ -87,6 +87,25 @@ struct AgentTarget {
     kind: ConfigKind,
 }
 
+/// T3 Code が管理する Antigravity インスタンスのディレクトリを名前順で返す。
+fn detect_t3_antigravity_dirs(homes: &HomePaths) -> Vec<PathBuf> {
+    let base = homes
+        .user_profile
+        .join(".t3")
+        .join("userdata")
+        .join("providers")
+        .join("antigravity");
+    let Ok(entries) = fs::read_dir(base) else {
+        return Vec::new();
+    };
+    let mut dirs: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.join("config").is_dir() || p.join("antigravity-acp").is_dir())
+        .collect();
+    dirs.sort();
+    dirs
+}
+
 fn detect_targets(homes: &HomePaths) -> Vec<AgentTarget> {
     let mut targets = Vec::new();
 
@@ -169,31 +188,171 @@ fn detect_targets(homes: &HomePaths) -> Vec<AgentTarget> {
         kind: ConfigKind::CodexToml,
     });
 
+    for instance in detect_t3_antigravity_dirs(homes) {
+        targets.push(AgentTarget {
+            name: "T3 Code (Antigravity)",
+            config_path: instance.join("config").join("mcp_config.json"),
+            detected: true,
+            kind: ConfigKind::JsonMcpServers,
+        });
+    }
+
     targets
 }
 
-const AGENT_RULE_CONTENT: &str = r#"# fastsh Usage (Windows)
-- ALWAYS route local shell commands, searches, git commands, builds, tests, and web fetches through `fastsh` MCP (`run`, `run_batch`, `session`) instead of PowerShell or Bash.
-- Batch independent lookups in 1 call with `fastsh/run_batch` (`cwd` + `cmds: [...]`), or chain dependent steps via `jobs: [{id, cmd, after: ["prev"]}]` (`$OUT_prev` / `$FILE_prev`).
-- Built-ins (0ms spawn, 64 MB cached): `rg --counts -F -e pat1 -e pat2`, `fd -e py . | xargs wc -l | grep -v ' total$' | sort -rn | head -n 5`, `awk`, `jq`, `cut`, `tr`, `outline`, `slice file:a-b`, `diff`.
-- Web docs: `fetch <url>` then drill from 1h cache via `--query`, `--find`, `--section`, or `--lines A-B`.
-- Background servers/REPLs: `session(action="start", wait_for="READY"|"port:3000")`, then `read`, `write`, `kill`.
-- Include `# allow-shell` only when an interactive TTY or host-only shell environment variable is strictly required.
-"#;
+macro_rules! hybrid_rule_body {
+    () => {
+        r#"# fastsh Usage (Windows, hybrid)
+- Prefer `fastsh` MCP (`run`, `run_batch`, `session`) over PowerShell/Bash for file/code searches, line/symbol counts, JSON/log/text processing, parallel multi-command lookups, web documentation fetching, and background server sessions.
+- Batch independent read/check commands in one `run_batch` call (`cwd` + `cmds: [...]`), or use `jobs: [{id, cmd, after: ["prev"]}]` for dependent steps (`$OUT_prev` / `$FILE_prev`).
+- Zero-spawn built-ins (64 MB RAM cache): `rg` (`--counts`, `-a`), `fd`, `outline`, `slice file:A-B`, `jq`, `awk`, `sed`, `diff`, `wc`, `sort`, `head`, `tail`, `stat`, `du`, `compact`.
+- Read web docs in 2 steps: `fetch <url>` for the `L...` structural map (1h cache), then `--query`, `--section`, `--find`, or `--lines A-B`.
+- Manage dev servers/REPLs via `session(action="start", wait_for="READY"|"port:3000")`, then `read`, `write`, `kill`.
+- Use the host's native PowerShell/Bash tool normally for shell control flow (`for`/`while`/`if`), heredocs, interactive TTYs, or Windows PowerShell cmdlets.
+"#
+    };
+}
 
-const AGY_ALWAYS_ON_RULE_CONTENT: &str = r#"---
+const AGENT_RULE_CONTENT: &str = hybrid_rule_body!();
+
+const AGY_ALWAYS_ON_RULE_CONTENT: &str = concat!(
+    r#"---
 trigger: always_on
-description: "Always route local shell commands, searches, git, builds, and web fetches through fastsh MCP."
+description: "Prefer fastsh MCP for searches, text processing, batched lookups, web docs, and server sessions; use the native shell when shell features are needed."
 ---
 
-# fastsh Usage (Windows)
-- ALWAYS route local shell commands, searches, git commands, builds, tests, and web fetches through `fastsh` MCP (`run`, `run_batch`, `session`) instead of PowerShell or Bash.
-- Batch independent lookups in 1 call with `fastsh/run_batch` (`cwd` + `cmds: [...]`), or chain dependent steps via `jobs: [{id, cmd, after: ["prev"]}]` (`$OUT_prev` / `$FILE_prev`).
-- Built-ins (0ms spawn, 64 MB cached): `rg --counts -F -e pat1 -e pat2`, `fd -e py . | xargs wc -l | grep -v ' total$' | sort -rn | head -n 5`, `awk`, `jq`, `cut`, `tr`, `outline`, `slice file:a-b`, `diff`.
-- Web docs: `fetch <url>` then drill from 1h cache via `--query`, `--find`, `--section`, or `--lines A-B`.
-- Background servers/REPLs: `session(action="start", wait_for="READY"|"port:3000")`, then `read`, `write`, `kill`.
-- Include `# allow-shell` only when an interactive TTY or host-only shell environment variable is strictly required.
-"#;
+"#,
+    hybrid_rule_body!()
+);
+
+fn is_claude_code_present(homes: &HomePaths) -> bool {
+    homes.user_profile.join(".claude.json").is_file() || homes.user_profile.join(".claude").is_dir()
+}
+
+/// 専用ルールファイルの一覧を (パス, 内容, インストール対象か) で返す。
+fn rule_files(homes: &HomePaths, t3_dirs: &[PathBuf]) -> Vec<(PathBuf, &'static str, bool)> {
+    let claude_dir = homes.user_profile.join(".claude");
+    let gemini_dir = homes.user_profile.join(".gemini");
+    let agy_ide_dir = gemini_dir.join("antigravity");
+
+    let mut files = vec![
+        (
+            claude_dir.join("rules").join("fastsh.md"),
+            AGENT_RULE_CONTENT,
+            is_claude_code_present(homes),
+        ),
+        (
+            gemini_dir.join("config").join("rules").join("fastsh.md"),
+            AGY_ALWAYS_ON_RULE_CONTENT,
+            gemini_dir.is_dir(),
+        ),
+        (
+            agy_ide_dir.join("global_workflows").join("fastsh.md"),
+            AGENT_RULE_CONTENT,
+            agy_ide_dir.is_dir(),
+        ),
+    ];
+    files.extend(t3_dirs.iter().map(|dir| {
+        (
+            dir.join("config").join("rules").join("fastsh.md"),
+            AGY_ALWAYS_ON_RULE_CONTENT,
+            true,
+        )
+    }));
+    files
+}
+
+/// Antigravity 形式の hooks.json の一覧を (パス, インストール対象か) で返す。
+fn antigravity_hook_files(homes: &HomePaths, t3_dirs: &[PathBuf]) -> Vec<(PathBuf, bool)> {
+    let gemini_dir = homes.user_profile.join(".gemini");
+    let mut files = vec![(gemini_dir.join("config").join("hooks.json"), gemini_dir.is_dir())];
+    files.extend(
+        t3_dirs
+            .iter()
+            .map(|dir| (dir.join("config").join("hooks.json"), true)),
+    );
+    files
+}
+
+const RULE_BLOCK_START: &str = "<!-- fastsh:start -->";
+const RULE_BLOCK_END: &str = "<!-- fastsh:end -->";
+
+fn codex_agents_md_path(homes: &HomePaths) -> PathBuf {
+    homes.user_profile.join(".codex").join("AGENTS.md")
+}
+
+/// マーカー行で囲まれた fastsh ブロックのバイト範囲を返す。
+/// 対になっていない開始マーカーがあっても、終了マーカーに最も近い開始マーカーを採るのでユーザーの本文は含まれない。
+fn managed_block_range(text: &str) -> Option<std::ops::Range<usize>> {
+    let mut offset = 0;
+    let mut start = None;
+    for line in text.split_inclusive('\n') {
+        let marker = strip_bom(line).trim();
+        if marker == RULE_BLOCK_START {
+            start = Some(offset);
+        } else if marker == RULE_BLOCK_END {
+            if let Some(begin) = start {
+                return Some(begin..offset + line.len());
+            }
+        }
+        offset += line.len();
+    }
+    None
+}
+
+fn read_text_or_empty(path: &Path) -> Result<String, String> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(format!("read error: {e}")),
+    }
+}
+
+fn upsert_managed_block(path: &Path, body: &str) -> Result<bool, String> {
+    let existing = read_text_or_empty(path)?;
+    let block = format!("{RULE_BLOCK_START}\n{body}\n{RULE_BLOCK_END}\n");
+    let has_user_text = !strip_bom(&existing).trim().is_empty();
+    let updated = match managed_block_range(&existing) {
+        Some(range) => {
+            let mut text = existing.clone();
+            text.replace_range(range, &block);
+            text
+        }
+        None if has_user_text => {
+            let separator = if existing.ends_with('\n') { "\n" } else { "\n\n" };
+            format!("{existing}{separator}{block}")
+        }
+        None => block,
+    };
+    if updated == existing {
+        return Ok(false);
+    }
+    let backed_up = has_user_text && ensure_backup(path)?;
+    atomic_write_text(path, &updated)?;
+    Ok(backed_up)
+}
+
+fn remove_managed_block(path: &Path) -> Result<bool, String> {
+    let existing = read_text_or_empty(path)?;
+    let Some(range) = managed_block_range(&existing) else {
+        return Ok(false);
+    };
+    let mut before = &existing[..range.start];
+    let after = &existing[range.end..];
+    // 末尾に追記したときの区切り用の空行も取り除く
+    if after.is_empty() && (before.ends_with("\n\n") || before.ends_with("\n\r\n")) {
+        before = before.strip_suffix('\n').unwrap_or(before);
+        before = before.strip_suffix('\r').unwrap_or(before);
+    }
+    let mut remaining = format!("{before}{after}");
+    if strip_bom(&remaining).trim().is_empty() {
+        remaining.clear();
+    } else {
+        ensure_backup(path)?;
+    }
+    atomic_write_text(path, &remaining)?;
+    Ok(true)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HookHost {
@@ -339,6 +498,7 @@ fn canonical_agent_meta(target_name: &str) -> (&'static str, &'static str) {
         "Cursor" => ("cursor", "Cursor"),
         "Windsurf" => ("windsurf", "Windsurf"),
         "Codex CLI" => ("codex", "Codex CLI"),
+        "T3 Code (Antigravity)" => ("t3-antigravity", "T3 Code (Antigravity)"),
         _ => ("other", "Other"),
     }
 }
@@ -501,13 +661,13 @@ pub fn run_install_with_opts(
 
     for t in &targets {
         if !t.detected {
-            out.push_str(&format!("  - {:<15} not detected ({})\n", t.name, t.config_path.display()));
+            out.push_str(&format!("  - {:<21} not detected ({})\n", t.name, t.config_path.display()));
             continue;
         }
         updated_count += 1;
         if dry_run {
             out.push_str(&format!(
-                "  ✔ {:<15} would update {}\n",
+                "  ✔ {:<21} would update {}\n",
                 t.name,
                 t.config_path.display()
             ));
@@ -522,7 +682,7 @@ pub fn run_install_with_opts(
             Ok(backed_up) => {
                 let bak_note = if backed_up { " (backup saved)" } else { "" };
                 out.push_str(&format!(
-                    "  ✔ {:<15} updated {}{}\n",
+                    "  ✔ {:<21} updated {}{}\n",
                     t.name,
                     t.config_path.display(),
                     bak_note
@@ -530,7 +690,7 @@ pub fn run_install_with_opts(
             }
             Err(e) => {
                 out.push_str(&format!(
-                    "  ✗ {:<15} failed {}: {}\n",
+                    "  ✗ {:<21} failed {}: {}\n",
                     t.name,
                     t.config_path.display(),
                     e
@@ -545,58 +705,49 @@ pub fn run_install_with_opts(
         out.push_str("\nNo supported AI agent config directories detected.\n");
     }
     if with_rules {
-        let claude_detected = homes.user_profile.join(".claude.json").is_file()
-            || homes.user_profile.join(".claude").is_dir();
-        let gemini_dir = homes.user_profile.join(".gemini");
-        let gemini_detected = gemini_dir.is_dir();
-        let agy_ide_dir = gemini_dir.join("antigravity");
+        let claude_detected = is_claude_code_present(homes);
+        let t3_dirs = detect_t3_antigravity_dirs(homes);
 
         out.push_str("\nAgent Rules:\n");
-        let claude_rules_dir = homes.user_profile.join(".claude").join("rules");
-        let claude_rule = claude_rules_dir.join("fastsh.md");
-        if claude_detected {
+        for (rule, content, wanted) in rule_files(homes, &t3_dirs) {
+            if !wanted {
+                continue;
+            }
             if dry_run {
-                out.push_str(&format!("  ✔ would write {}\n", claude_rule.display()));
+                out.push_str(&format!("  ✔ would write {}\n", rule.display()));
             } else {
-                match atomic_write_text(&claude_rule, AGENT_RULE_CONTENT) {
-                    Ok(()) => out.push_str(&format!("  ✔ wrote {}\n", claude_rule.display())),
-                    Err(e) => out.push_str(&format!("  ✗ failed {}: {e}\n", claude_rule.display())),
+                match atomic_write_text(&rule, content) {
+                    Ok(()) => out.push_str(&format!("  ✔ wrote {}\n", rule.display())),
+                    Err(e) => out.push_str(&format!("  ✗ failed {}: {e}\n", rule.display())),
                 }
             }
         }
-        let gemini_rules_dir = gemini_dir.join("config").join("rules");
-        let gemini_rule = gemini_rules_dir.join("fastsh.md");
-        if gemini_detected {
+        if homes.user_profile.join(".codex").is_dir() {
+            let agents_md = codex_agents_md_path(homes);
             if dry_run {
-                out.push_str(&format!("  ✔ would write {}\n", gemini_rule.display()));
+                out.push_str(&format!("  ✔ would update {}\n", agents_md.display()));
             } else {
-                match atomic_write_text(&gemini_rule, AGY_ALWAYS_ON_RULE_CONTENT) {
-                    Ok(()) => out.push_str(&format!("  ✔ wrote {}\n", gemini_rule.display())),
-                    Err(e) => out.push_str(&format!("  ✗ failed {}: {e}\n", gemini_rule.display())),
-                }
-            }
-        }
-        let agy_legacy_rules_dir = agy_ide_dir.join("global_workflows");
-        let agy_legacy_rule = agy_legacy_rules_dir.join("fastsh.md");
-        if agy_ide_dir.is_dir() {
-            if dry_run {
-                out.push_str(&format!("  ✔ would write {}\n", agy_legacy_rule.display()));
-            } else {
-                match atomic_write_text(&agy_legacy_rule, AGENT_RULE_CONTENT) {
-                    Ok(()) => out.push_str(&format!("  ✔ wrote {}\n", agy_legacy_rule.display())),
-                    Err(e) => out.push_str(&format!("  ✗ failed {}: {e}\n", agy_legacy_rule.display())),
+                match upsert_managed_block(&agents_md, AGENT_RULE_CONTENT) {
+                    Ok(bak) => {
+                        let note = if bak { " (backup saved)" } else { "" };
+                        out.push_str(&format!("  ✔ updated {}{}\n", agents_md.display(), note));
+                    }
+                    Err(e) => out.push_str(&format!("  ✗ failed {}: {e}\n", agents_md.display())),
                 }
             }
         }
 
-        if !no_hooks && (gemini_detected || claude_detected) {
+        let agy_hook_targets: Vec<PathBuf> = antigravity_hook_files(homes, &t3_dirs)
+            .into_iter()
+            .filter_map(|(path, wanted)| wanted.then_some(path))
+            .collect();
+        if !no_hooks && (!agy_hook_targets.is_empty() || claude_detected) {
             out.push_str("\nEnforcement Hooks:\n");
-            let agy_hooks = gemini_dir.join("config").join("hooks.json");
-            if gemini_detected {
+            for agy_hooks in &agy_hook_targets {
                 if dry_run {
                     out.push_str(&format!("  ✔ would update {}\n", agy_hooks.display()));
                 } else {
-                    match upsert_antigravity_hook(&agy_hooks, &target_exe) {
+                    match upsert_antigravity_hook(agy_hooks, &target_exe) {
                         Ok(bak) => {
                             let note = if bak { " (backup saved)" } else { "" };
                             out.push_str(&format!("  ✔ updated {}{}\n", agy_hooks.display(), note));
@@ -645,7 +796,7 @@ pub fn run_uninstall_with_paths(homes: &HomePaths, dry_run: bool) -> Result<Stri
     let targets = detect_targets(homes);
     for t in &targets {
         if !t.config_path.is_file() {
-            out.push_str(&format!("  - {:<15} not found ({})\n", t.name, t.config_path.display()));
+            out.push_str(&format!("  - {:<21} not found ({})\n", t.name, t.config_path.display()));
             continue;
         }
         if dry_run {
@@ -661,13 +812,13 @@ pub fn run_uninstall_with_paths(homes: &HomePaths, dry_run: bool) -> Result<Stri
             };
             if has_entry {
                 out.push_str(&format!(
-                    "  ✔ {:<15} would remove fastsh from {}\n",
+                    "  ✔ {:<21} would remove fastsh from {}\n",
                     t.name,
                     t.config_path.display()
                 ));
             } else {
                 out.push_str(&format!(
-                    "  - {:<15} fastsh not present ({})\n",
+                    "  - {:<21} fastsh not present ({})\n",
                     t.name,
                     t.config_path.display()
                 ));
@@ -681,17 +832,17 @@ pub fn run_uninstall_with_paths(homes: &HomePaths, dry_run: bool) -> Result<Stri
         };
         match res {
             Ok(true) => out.push_str(&format!(
-                "  ✔ {:<15} removed fastsh from {}\n",
+                "  ✔ {:<21} removed fastsh from {}\n",
                 t.name,
                 t.config_path.display()
             )),
             Ok(false) => out.push_str(&format!(
-                "  - {:<15} fastsh not present ({})\n",
+                "  - {:<21} fastsh not present ({})\n",
                 t.name,
                 t.config_path.display()
             )),
             Err(e) => out.push_str(&format!(
-                "  ✗ {:<15} failed {}: {}\n",
+                "  ✗ {:<21} failed {}: {}\n",
                 t.name,
                 t.config_path.display(),
                 e
@@ -699,25 +850,18 @@ pub fn run_uninstall_with_paths(homes: &HomePaths, dry_run: bool) -> Result<Stri
         }
     }
 
-    let rule_files = [
-        homes.user_profile.join(".claude").join("rules").join("fastsh.md"),
-        homes
-            .user_profile
-            .join(".gemini")
-            .join("config")
-            .join("rules")
-            .join("fastsh.md"),
-        homes
-            .user_profile
-            .join(".gemini")
-            .join("antigravity")
-            .join("global_workflows")
-            .join("fastsh.md"),
-    ];
-    let existing_rules: Vec<&PathBuf> = rule_files.iter().filter(|p| p.is_file()).collect();
-    if !existing_rules.is_empty() {
+    let t3_dirs = detect_t3_antigravity_dirs(homes);
+    let existing_rules: Vec<PathBuf> = rule_files(homes, &t3_dirs)
+        .into_iter()
+        .map(|(path, _, _)| path)
+        .filter(|p| p.is_file())
+        .collect();
+    let agents_md = codex_agents_md_path(homes);
+    let has_codex_block =
+        fs::read_to_string(&agents_md).is_ok_and(|s| managed_block_range(&s).is_some());
+    if !existing_rules.is_empty() || has_codex_block {
         out.push_str("\nAgent Rules:\n");
-        for rule in existing_rules {
+        for rule in &existing_rules {
             if dry_run {
                 out.push_str(&format!("  ✔ would remove {}\n", rule.display()));
             } else {
@@ -727,19 +871,36 @@ pub fn run_uninstall_with_paths(homes: &HomePaths, dry_run: bool) -> Result<Stri
                 }
             }
         }
+        if has_codex_block {
+            if dry_run {
+                out.push_str(&format!("  ✔ would remove fastsh block from {}\n", agents_md.display()));
+            } else {
+                match remove_managed_block(&agents_md) {
+                    Ok(true) => out.push_str(&format!(
+                        "  ✔ removed fastsh block from {}\n",
+                        agents_md.display()
+                    )),
+                    Ok(false) => {}
+                    Err(e) => out.push_str(&format!("  ✗ failed {}: {e}\n", agents_md.display())),
+                }
+            }
+        }
     }
 
-    let agy_hooks = homes.user_profile.join(".gemini").join("config").join("hooks.json");
+    let agy_hook_targets: Vec<PathBuf> = antigravity_hook_files(homes, &t3_dirs)
+        .into_iter()
+        .map(|(path, _)| path)
+        .filter(|p| antigravity_hooks_has_fastsh(p))
+        .collect();
     let claude_settings = homes.user_profile.join(".claude").join("settings.json");
-    let has_agy_hook = antigravity_hooks_has_fastsh(&agy_hooks);
     let has_claude_hook = claude_settings_has_fastsh(&claude_settings);
-    if has_agy_hook || has_claude_hook {
+    if !agy_hook_targets.is_empty() || has_claude_hook {
         out.push_str("\nEnforcement Hooks:\n");
-        if has_agy_hook {
+        for agy_hooks in &agy_hook_targets {
             if dry_run {
                 out.push_str(&format!("  ✔ would remove fastsh hook from {}\n", agy_hooks.display()));
             } else {
-                match remove_antigravity_hook(&agy_hooks) {
+                match remove_antigravity_hook(agy_hooks) {
                     Ok(true) => out.push_str(&format!("  ✔ removed fastsh hook from {}\n", agy_hooks.display())),
                     Ok(false) => {}
                     Err(e) => out.push_str(&format!("  ✗ failed {}: {e}\n", agy_hooks.display())),
@@ -2180,6 +2341,88 @@ mod tests {
         assert_eq!(pre_after_un.len(), 1);
         assert_eq!(pre_after_un[0]["hooks"].as_array().unwrap().len(), 1);
         assert_eq!(pre_after_un[0]["hooks"][0]["command"], "my-custom-guard.sh");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn t3_code_antigravity_and_codex_agents_md_roundtrip() {
+        let (base, homes) = temp_homes("t3_codex");
+        let instance = homes
+            .user_profile
+            .join(".t3")
+            .join("userdata")
+            .join("providers")
+            .join("antigravity")
+            .join("ac0a3dfd");
+        let t3_config = instance.join("config");
+        fs::create_dir_all(&t3_config).unwrap();
+        let t3_mcp = t3_config.join("mcp_config.json");
+        fs::write(&t3_mcp, r#"{"mcpServers":{"hindsight":{"command":"hindsight.exe"}}}"#).unwrap();
+        fs::create_dir_all(homes.user_profile.join(".claude")).unwrap();
+        let codex_dir = homes.user_profile.join(".codex");
+        fs::create_dir_all(&codex_dir).unwrap();
+        let agents_md = codex_dir.join("AGENTS.md");
+        fs::write(&agents_md, "# 自分のルール\n- above\n").unwrap();
+
+        let src_exe = std::env::current_exe().unwrap();
+        let out = run_install_with_opts(&homes, &src_exe, false, None, true, true).unwrap();
+        assert!(out.contains("T3 Code (Antigravity)"));
+
+        let mcp: Value = serde_json::from_str(&fs::read_to_string(&t3_mcp).unwrap()).unwrap();
+        assert_eq!(mcp["mcpServers"]["hindsight"]["command"], "hindsight.exe");
+        assert_eq!(mcp["mcpServers"]["fastsh"]["args"][0], "mcp");
+        let t3_rule = t3_config.join("rules").join("fastsh.md");
+        assert!(fs::read_to_string(&t3_rule)
+            .unwrap()
+            .starts_with("---\ntrigger: always_on\n"));
+        let claude_rule = homes.user_profile.join(".claude").join("rules").join("fastsh.md");
+        assert!(claude_rule.is_file());
+        assert!(!t3_config.join("hooks.json").exists());
+        assert_eq!(
+            fs::read_to_string(codex_dir.join("AGENTS.md.fastsh.bak")).unwrap(),
+            "# 自分のルール\n- above\n"
+        );
+
+        let mut with_below = fs::read_to_string(&agents_md).unwrap();
+        with_below.push_str("- below\n");
+        fs::write(&agents_md, &with_below).unwrap();
+        run_install_with_opts(&homes, &src_exe, false, None, true, true).unwrap();
+        let reinstalled = fs::read_to_string(&agents_md).unwrap();
+        assert_eq!(reinstalled, with_below);
+        assert_eq!(reinstalled.matches(RULE_BLOCK_START).count(), 1);
+        assert_eq!(reinstalled.matches(RULE_BLOCK_END).count(), 1);
+
+        run_install_with_opts(&homes, &src_exe, false, None, true, false).unwrap();
+        assert!(antigravity_hooks_has_fastsh(&t3_config.join("hooks.json")));
+
+        run_uninstall_with_paths(&homes, false).unwrap();
+        let mcp_after: Value = serde_json::from_str(&fs::read_to_string(&t3_mcp).unwrap()).unwrap();
+        assert_eq!(mcp_after["mcpServers"]["hindsight"]["command"], "hindsight.exe");
+        assert!(mcp_after["mcpServers"].get("fastsh").is_none());
+        assert!(!t3_rule.exists());
+        assert!(!claude_rule.exists());
+        assert!(!antigravity_hooks_has_fastsh(&t3_config.join("hooks.json")));
+        assert_eq!(
+            fs::read_to_string(&agents_md).unwrap(),
+            "# 自分のルール\n- above\n\n- below\n"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn managed_block_restores_original_and_ignores_orphan_marker() {
+        let (base, homes) = temp_homes("managed_block");
+        let path = homes.user_profile.join("AGENTS.md");
+
+        for original in ["", "a\n", "a\n\n", "a\r\nb\r\n", "<!-- fastsh:start -->\nkeep\n"] {
+            fs::write(&path, original).unwrap();
+            upsert_managed_block(&path, "body").unwrap();
+            upsert_managed_block(&path, "body").unwrap();
+            assert!(remove_managed_block(&path).unwrap());
+            assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        }
 
         let _ = fs::remove_dir_all(&base);
     }
