@@ -398,8 +398,9 @@ impl CodeFence {
 }
 
 fn is_top_level_marker(content: &str, marker: &str) -> bool {
-    let without_spaces = content.trim_start_matches(' ');
-    content.len() - without_spaces.len() <= 3 && without_spaces.trim_end() == marker
+    content
+        .strip_prefix(marker)
+        .is_some_and(|rest| rest.trim_matches([' ', '\t', '\r', '\n']).is_empty())
 }
 
 fn managed_block_range(text: &str) -> Option<std::ops::Range<usize>> {
@@ -2570,6 +2571,7 @@ mod tests {
             "   ````\n```\n~~~~\n<!-- fastsh:start -->\n<!-- fastsh:end -->\n````\n",
             "    ```md\n\nnormal paragraph\n",
             " - list item\n    ```md\n    <!-- fastsh:start -->\n    <!-- fastsh:end -->\n    ```\n",
+            "- item\n\n    ```md\n  <!-- fastsh:start -->\n  example\n  <!-- fastsh:end -->\n    ```\n",
             "    <!-- fastsh:start -->\n    <!-- fastsh:end -->\n",
             "\t<!-- fastsh:start -->\n\t<!-- fastsh:end -->\n",
         ] {
