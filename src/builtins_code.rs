@@ -1338,6 +1338,12 @@ pub(crate) fn looks_like_code_symbol(line: &str) -> bool {
         || is_outline_line("luau", line)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OutlineReadMode {
+    WarmWatchedTree,
+    VerifyMtime,
+}
+
 pub(crate) fn run_outline_sync(
     args: &[String],
     cwd: &Path,
@@ -1375,12 +1381,12 @@ pub(crate) fn run_outline_sync(
             Err(msg) => return (1, String::new(), format!("{msg}\n")),
         };
         if full.is_file() {
-            files.push((full, false));
+            files.push((full, OutlineReadMode::VerifyMtime));
         } else if full.is_dir() {
             let cache = workspace_cache::global();
             if let Some(tree) = cache.get_tree(&full, false, false, None) {
                 for e in tree.entries.iter().filter(|e| e.is_file && ctx.root.as_ref().is_none_or(|r| check_path_within_root_access(r, &e.abs_path, PathAccess::Read).is_ok())) {
-                    files.push((e.abs_path.clone(), true));
+                    files.push((e.abs_path.clone(), OutlineReadMode::WarmWatchedTree));
                 }
             } else {
                 let ticket = cache.begin_watched_walk(&full);
@@ -1402,8 +1408,8 @@ pub(crate) fn run_outline_sync(
                     let (is_f, is_d, is_l) = (ft.is_some_and(|t| t.is_file()), ft.is_some_and(|t| t.is_dir()), ft.is_some_and(|t| t.is_symlink()));
                     let p = e.into_path();
                     if ctx.root.as_ref().is_none_or(|r| check_path_within_root_access(r, &p, PathAccess::Read).is_ok()) {
-                        if is_f { files.push((p.clone(), ticket.is_some())); }
-                        if ticket.is_some() && (is_f || (is_d && depth > 0)) {
+                        if is_f { files.push((p.clone(), OutlineReadMode::VerifyMtime)); }
+                        if ticket.is_some() && (is_f || ((is_d || is_l) && depth > 0)) {
                             tree_entries.push(workspace_cache::CachedFileEntry { abs_path: p.clone(), rel_path: format_path_display(&full, &p), file_name: p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string(),
                                 ext_lower: if is_f { p.extension().and_then(|x| x.to_str()).map(|x| x.to_ascii_lowercase()).unwrap_or_default() } else { String::new() }, is_dir: is_d, is_file: is_f, is_symlink: is_l });
                         }
@@ -1418,34 +1424,43 @@ pub(crate) fn run_outline_sync(
             return (1, String::new(), format!("outline: {t}: not found\n"));
         }
     }
-    files.sort();
+    files.sort_by(|a, b| a.0.cmp(&b.0));
 
     let mut out = String::new();
     let mut emitted = 0usize;
     let mut truncated = false;
     let cache = workspace_cache::global();
-    'files: for (file, watched) in files {
+    'files: for (file, mode) in files {
         if max_lines > 0 && emitted >= max_lines {
             truncated = true;
             break;
         }
-        let bytes = if let Some(b) = watched.then(|| cache.get_cached_bytes(&file)).flatten() {
-            if b.len() as u64 > MAX_OUTLINE_FILE_BYTES {
-                continue;
+        let bytes = match mode {
+            OutlineReadMode::WarmWatchedTree => {
+                if let Some(b) = cache.get_cached_bytes(&file) {
+                    if b.len() as u64 > MAX_OUTLINE_FILE_BYTES {
+                        continue;
+                    }
+                    b
+                } else {
+                    if std::fs::metadata(&file).is_ok_and(|m| m.len() > MAX_OUTLINE_FILE_BYTES) {
+                        continue;
+                    }
+                    let Ok(b) = cache.read_file_for_watched_walk(&file) else {
+                        continue;
+                    };
+                    b
+                }
             }
-            b
-        } else {
-            if std::fs::metadata(&file).is_ok_and(|m| m.len() > MAX_OUTLINE_FILE_BYTES) {
-                continue;
+            OutlineReadMode::VerifyMtime => {
+                if std::fs::metadata(&file).is_ok_and(|m| m.len() > MAX_OUTLINE_FILE_BYTES) {
+                    continue;
+                }
+                let Ok(b) = cache.read_file_verified(&file) else {
+                    continue;
+                };
+                b
             }
-            let Ok(b) = (if watched {
-                cache.read_file_for_watched_walk(&file)
-            } else {
-                cache.read_file_verified(&file)
-            }) else {
-                continue;
-            };
-            b
         };
         let ext = file
             .extension()
@@ -1713,6 +1728,41 @@ mod tests {
         assert!(is_outline_line("rs", "const fn cval() -> usize { 1 }"));
         assert!(!is_outline_line("rs", "pub(crate) use foo::bar;"));
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn outline_refreshes_stale_wc_cache_before_watcher_starts() {
+        let base = std::env::temp_dir().join(format!("fastsh_outline_stale_wc_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("src")).unwrap();
+        let lib_rs = base.join("src/lib.rs");
+        fs::write(&lib_rs, "pub fn old_symbol_name() {}\n").unwrap();
+        let cwd = base.to_string_lossy().into_owned();
+
+        let wc_res = crate::shell::run_command("wc src/lib.rs", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(wc_res.exit_code, 0, "stderr: {}", wc_res.stderr);
+
+        fs::write(&lib_rs, "pub fn brand_new_symbol_name() {}\n").unwrap();
+
+        let outline_res = crate::shell::run_command("outline .", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(outline_res.exit_code, 0, "stderr: {}", outline_res.stderr);
+        assert!(
+            outline_res.stdout.contains("brand_new_symbol_name"),
+            "stdout: {}",
+            outline_res.stdout
+        );
+        assert!(
+            !outline_res.stdout.contains("old_symbol_name"),
+            "stdout: {}",
+            outline_res.stdout
+        );
+
+        workspace_cache::global().unwatch_root(&base);
         let _ = fs::remove_dir_all(&base);
     }
 }

@@ -3413,6 +3413,26 @@ fn parse_awk_simple(toks: &[AwkTok]) -> Result<AwkStmt, String> {
     }
 }
 
+fn apply_awk_v_assignment(vm: &mut AwkVm, kv: &str) {
+    let Some((k, val)) = kv.split_once('=') else {
+        return;
+    };
+    if k == "FS" {
+        vm.fs = val.to_string();
+    } else if k == "OFS" {
+        vm.ofs = val.to_string();
+    } else if k == "NR" {
+        if let Ok(n) = val.trim().parse::<usize>() {
+            vm.nr = n;
+        }
+    } else if k == "FNR" {
+        if let Ok(n) = val.trim().parse::<usize>() {
+            vm.fnr = n;
+        }
+    }
+    vm.set_var(k.to_string(), val.to_string());
+}
+
 pub(crate) fn run_awk_sync(
     args: &[String],
     cwd: &Path,
@@ -3452,14 +3472,7 @@ pub(crate) fn run_awk_sync(
                 "-v" => {
                     i += 1;
                     if let Some(v) = args.get(i) {
-                        if let Some((k, val)) = v.split_once('=') {
-                            if k == "FS" {
-                                vm.fs = val.to_string();
-                            } else if k == "OFS" {
-                                vm.ofs = val.to_string();
-                            }
-                            vm.vars.insert(k.to_string(), val.to_string());
-                        }
+                        apply_awk_v_assignment(&mut vm, v);
                     }
                 }
                 s if s.starts_with("-F") && s.len() > 2 => {
@@ -3467,14 +3480,7 @@ pub(crate) fn run_awk_sync(
                     vm.vars.insert("FS".to_string(), vm.fs.clone());
                 }
                 s if s.starts_with("-v") && s.len() > 2 => {
-                    if let Some((k, val)) = s[2..].split_once('=') {
-                        if k == "FS" {
-                            vm.fs = val.to_string();
-                        } else if k == "OFS" {
-                            vm.ofs = val.to_string();
-                        }
-                        vm.vars.insert(k.to_string(), val.to_string());
-                    }
+                    apply_awk_v_assignment(&mut vm, &s[2..]);
                 }
                 s if s.starts_with('-') && s.len() > 1 => {
                     let _ = stderr.write_line(&format!("awk: unsupported flag '{s}'"));
@@ -3638,5 +3644,31 @@ mod tests {
         .unwrap();
         assert_eq!(res.exit_code, 0, "stderr: {}", res.stderr);
         assert_eq!(res.stdout.trim(), "a|b|c|2");
+    }
+
+    #[tokio::test]
+    async fn awk_v_nr_and_fnr_in_begin_and_records() {
+        let begin_nr = crate::shell::run_command("awk -v NR=5 'BEGIN { print NR }'", None, None)
+            .await
+            .unwrap();
+        assert_eq!(begin_nr.exit_code, 0, "stderr: {}", begin_nr.stderr);
+        assert_eq!(begin_nr.stdout.trim(), "5");
+
+        let begin_fnr = crate::shell::run_command("awk -vFNR=7 'BEGIN { print FNR }'", None, None)
+            .await
+            .unwrap();
+        assert_eq!(begin_fnr.exit_code, 0, "stderr: {}", begin_fnr.stderr);
+        assert_eq!(begin_fnr.stdout.trim(), "7");
+
+        let piped_nr = crate::shell::run_command(
+            "printf 'a\\nb\\n' | awk -v NR=5 '{ print NR }'",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(piped_nr.exit_code, 0, "stderr: {}", piped_nr.stderr);
+        let lines: Vec<&str> = piped_nr.stdout.lines().collect();
+        assert_eq!(lines, vec!["6", "7"]);
     }
 }
