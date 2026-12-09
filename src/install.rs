@@ -207,6 +207,25 @@ fn resolve_config_file(dir: &Path, file_name: &str, preferred_alt: Option<&str>)
     dir.join(file_name)
 }
 
+/// T3 Code が管理する Antigravity インスタンスのディレクトリ一覧 (辞書順)。
+fn detect_t3_antigravity_dirs(homes: &HomePaths) -> Vec<PathBuf> {
+    let base = homes
+        .user_profile
+        .join(".t3")
+        .join("userdata")
+        .join("providers")
+        .join("antigravity");
+    let Ok(entries) = fs::read_dir(base) else {
+        return Vec::new();
+    };
+    let mut dirs: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.join("config").is_dir() || p.join("antigravity-acp").is_dir())
+        .collect();
+    dirs.sort();
+    dirs
+}
+
 fn detect_targets(homes: &HomePaths) -> Vec<AgentTarget> {
     let mut targets = Vec::new();
 
@@ -274,6 +293,19 @@ fn detect_targets(homes: &HomePaths) -> Vec<AgentTarget> {
                             kind: cfg.kind,
                         });
                     }
+                }
+            }
+            DetectMode::T3AntigravityInstances => {
+                for instance in detect_t3_antigravity_dirs(homes) {
+                    targets.push(AgentTarget {
+                        id: spec.id,
+                        canonical_name: spec.display_name,
+                        name: cfg.label,
+                        default_preset: spec.default_preset,
+                        config_path: instance.join("config").join(cfg.file_name),
+                        detected: true,
+                        kind: cfg.kind,
+                    });
                 }
             }
             DetectMode::FileOnly => {
@@ -751,6 +783,40 @@ fn is_mcp_ready(targets: &[AgentTarget], id: &str, dry_run: bool) -> bool {
         .any(|t| t.id == id && t.detected && (dry_run || is_target_configured(t)))
 }
 
+/// 指定した MCP 設定ファイルに対応するターゲットが検出済み (実行時は設定済みも要求) か。
+fn is_config_ready(targets: &[AgentTarget], config_path: &Path, dry_run: bool) -> bool {
+    targets.iter().any(|t| {
+        t.config_path == config_path && t.detected && (dry_run || is_target_configured(t))
+    })
+}
+
+fn rule_target(
+    agent: &'static str,
+    path: PathBuf,
+    format: RuleFormat,
+    include_allow_shell: bool,
+    detected: bool,
+) -> RuleTarget {
+    match format {
+        RuleFormat::OwnedFile {
+            always_on_frontmatter,
+            mcp_prefixed,
+        } => RuleTarget::Standalone {
+            agent,
+            path,
+            content: render_rule_content(always_on_frontmatter, mcp_prefixed, include_allow_shell),
+            marker: None,
+            detected,
+        },
+        RuleFormat::MarkedBlock { mcp_prefixed } => RuleTarget::MarkedBlock {
+            agent,
+            path,
+            content: render_rule_content(false, mcp_prefixed, include_allow_shell),
+            detected,
+        },
+    }
+}
+
 fn detect_rule_targets(
     homes: &HomePaths,
     targets: &[AgentTarget],
@@ -762,43 +828,37 @@ fn detect_rule_targets(
         if spec.rules.is_empty() {
             continue;
         }
-        let ready = is_mcp_ready(targets, spec.id, dry_run);
         let include_allow_shell = !no_hooks && spec.hook.is_some();
         for r in spec.rules {
-            let path = homes.join_rel(r.base, r.rel_path);
+            if spec.config.detect_mode == DetectMode::T3AntigravityInstances {
+                for instance in detect_t3_antigravity_dirs(homes) {
+                    let config_dir = instance.join("config");
+                    let detected = is_config_ready(
+                        targets,
+                        &config_dir.join(spec.config.file_name),
+                        dry_run,
+                    );
+                    rules.push(rule_target(
+                        spec.id,
+                        config_dir.join("rules").join("fastsh.md"),
+                        r.format,
+                        include_allow_shell,
+                        detected,
+                    ));
+                }
+                continue;
+            }
             let dir_ok = r
                 .requires_dir
                 .is_none_or(|(base, segs)| homes.join_rel(base, segs).is_dir());
-            let detected = ready && dir_ok;
-            match r.format {
-                RuleFormat::OwnedFile {
-                    always_on_frontmatter,
-                    mcp_prefixed,
-                } => {
-                    let content = render_rule_content(
-                        always_on_frontmatter,
-                        mcp_prefixed,
-                        include_allow_shell,
-                    );
-                    rules.push(RuleTarget::Standalone {
-                        agent: spec.id,
-                        path,
-                        content,
-                        marker: None,
-                        detected,
-                    });
-                }
-                RuleFormat::MarkedBlock { mcp_prefixed } => {
-                    let content =
-                        render_rule_content(false, mcp_prefixed, include_allow_shell);
-                    rules.push(RuleTarget::MarkedBlock {
-                        agent: spec.id,
-                        path,
-                        content,
-                        detected,
-                    });
-                }
-            }
+            let detected = is_mcp_ready(targets, spec.id, dry_run) && dir_ok;
+            rules.push(rule_target(
+                spec.id,
+                homes.join_rel(r.base, r.rel_path),
+                r.format,
+                include_allow_shell,
+                detected,
+            ));
         }
     }
     rules
@@ -836,6 +896,23 @@ fn detect_hook_targets(homes: &HomePaths, targets: &[AgentTarget], dry_run: bool
             continue;
         };
         match hook.kind {
+            AgentHookKind::JsonAntigravity
+                if spec.config.detect_mode == DetectMode::T3AntigravityInstances =>
+            {
+                for instance in detect_t3_antigravity_dirs(homes) {
+                    let config_dir = instance.join("config");
+                    hooks.push(HookTarget::Json {
+                        agent: spec.id,
+                        path: config_dir.join("hooks.json"),
+                        kind: JsonHookKind::Antigravity,
+                        detected: is_config_ready(
+                            targets,
+                            &config_dir.join(spec.config.file_name),
+                            dry_run,
+                        ),
+                    });
+                }
+            }
             AgentHookKind::JsonAntigravity
             | AgentHookKind::JsonClaudeCode
             | AgentHookKind::JsonZcode => {
@@ -1190,13 +1267,20 @@ pub fn run_install_filtered(
 
         let mut hook_targets = detect_hook_targets(homes, &targets, dry_run);
         hook_targets.retain(|h| allowed(h.agent()));
-        if !no_hooks
-            && hook_targets.iter().any(|h| match h {
-                HookTarget::Json { detected, .. } | HookTarget::Standalone { detected, .. } => {
-                    *detected
-                }
-            })
-        {
+        if no_hooks {
+            // `--with-rules` から `--with-rules --no-hooks` へ切り替えても収束するよう、導入済みの fastsh フックだけを外す。
+            let mut cleanup_warnings = Vec::new();
+            remove_hook_targets(
+                installed_hook_targets(hook_targets),
+                dry_run,
+                &mut out,
+                &mut cleanup_warnings,
+            );
+        } else if hook_targets.iter().any(|h| match h {
+            HookTarget::Json { detected, .. } | HookTarget::Standalone { detected, .. } => {
+                *detected
+            }
+        }) {
             out.push_str("\nEnforcement Hooks:\n");
             for h in &hook_targets {
                 match h {
@@ -1327,6 +1411,108 @@ fn msix_physical_path(homes: &HomePaths, path: &Path) -> Option<PathBuf> {
         .flatten()
         .map(|pkg| pkg.path().join("LocalCache").join(area).join(rest))
         .find(|candidate| candidate.is_file() && file_identity(candidate) == Some(id))
+}
+
+/// fastsh が導入済みのフックだけを残す。
+fn installed_hook_targets(hooks: Vec<HookTarget>) -> Vec<HookTarget> {
+    hooks
+        .into_iter()
+        .filter(|h| match h {
+            HookTarget::Json { path, kind, .. } => json_hook_has_fastsh(path, *kind),
+            HookTarget::Standalone {
+                path,
+                marker,
+                cordis_patch,
+                ..
+            } => {
+                is_standalone_file_managed(path, *marker)
+                    || cordis_patch
+                        .as_ref()
+                        .is_some_and(|c| has_marked_block(c, DSH_HOOK_START))
+            }
+        })
+        .collect()
+}
+
+/// 導入済みの fastsh フックだけを削除する (`dry_run` では表示のみ)。同じファイル内のユーザー設定は残す。
+fn remove_hook_targets(
+    active_hooks: Vec<HookTarget>,
+    dry_run: bool,
+    out: &mut String,
+    warnings: &mut Vec<String>,
+) {
+    if !active_hooks.is_empty() {
+        out.push_str("\nEnforcement Hooks:\n");
+        for h in active_hooks {
+            match h {
+                HookTarget::Json { path, kind, .. } => {
+                    if dry_run {
+                        out.push_str(&format!("  ✔ would remove fastsh hook from {}\n", path.display()));
+                    } else {
+                        match remove_json_hook(&path, kind) {
+                            Ok(true) => out.push_str(&format!(
+                                "  ✔ removed fastsh hook from {}\n",
+                                path.display()
+                            )),
+                            Ok(false) => {}
+                            Err(e) => {
+                                let warn = format!("{}: {e}", path.display());
+                                out.push_str(&format!("  ⚠ {warn}\n"));
+                                warnings.push(warn);
+                            }
+                        }
+                    }
+                }
+                HookTarget::Standalone {
+                    path,
+                    marker,
+                    cordis_patch,
+                    ..
+                } => {
+                    if dry_run {
+                        if let Some(cordis) = cordis_patch {
+                            match check_marked_block(&cordis, DSH_HOOK_START, DSH_HOOK_END) {
+                                Ok(_) => out.push_str(&format!(
+                                    "  ✔ would remove fastsh guard from {} and {}\n",
+                                    cordis.display(),
+                                    path.display()
+                                )),
+                                Err(e) => {
+                                    let enriched = format_cordis_hook_error(&cordis, &path, e);
+                                    let warn = format!("{}: {enriched}", cordis.display());
+                                    out.push_str(&format!("  ⚠ {warn}\n"));
+                                    warnings.push(warn);
+                                }
+                            }
+                        } else {
+                            out.push_str(&format!("  ✔ would remove {}\n", path.display()));
+                        }
+                    } else {
+                        match remove_standalone_hook(&path, marker, cordis_patch.as_deref()) {
+                            Ok(true) => {
+                                if let Some(cordis) = cordis_patch {
+                                    out.push_str(&format!(
+                                        "  ✔ removed fastsh guard from {} and {}\n",
+                                        cordis.display(),
+                                        path.display()
+                                    ));
+                                } else {
+                                    out.push_str(&format!("  ✔ removed {}\n", path.display()));
+                                }
+                            }
+                            Ok(false) => {}
+                            Err(e) => {
+                                let target = cordis_patch.as_deref().unwrap_or(&path);
+                                let warn = format!("{}: {e}", target.display());
+                                out.push_str(&format!("  ⚠ {warn}\n"));
+                                warnings.push(warn);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 pub fn run_uninstall_with_paths(homes: &HomePaths, dry_run: bool) -> Result<String, String> {
@@ -1477,95 +1663,8 @@ pub fn run_uninstall_with_paths(homes: &HomePaths, dry_run: bool) -> Result<Stri
         }
     }
 
-    let active_hooks: Vec<HookTarget> = detect_hook_targets(homes, &targets, true)
-        .into_iter()
-        .filter(|h| match h {
-            HookTarget::Json { path, kind, .. } => json_hook_has_fastsh(path, *kind),
-            HookTarget::Standalone {
-                path,
-                marker,
-                cordis_patch,
-                ..
-            } => {
-                is_standalone_file_managed(path, *marker)
-                    || cordis_patch
-                        .as_ref()
-                        .is_some_and(|c| has_marked_block(c, DSH_HOOK_START))
-            }
-        })
-        .collect();
-    if !active_hooks.is_empty() {
-        out.push_str("\nEnforcement Hooks:\n");
-        for h in active_hooks {
-            match h {
-                HookTarget::Json { path, kind, .. } => {
-                    if dry_run {
-                        out.push_str(&format!("  ✔ would remove fastsh hook from {}\n", path.display()));
-                    } else {
-                        match remove_json_hook(&path, kind) {
-                            Ok(true) => out.push_str(&format!(
-                                "  ✔ removed fastsh hook from {}\n",
-                                path.display()
-                            )),
-                            Ok(false) => {}
-                            Err(e) => {
-                                let warn = format!("{}: {e}", path.display());
-                                out.push_str(&format!("  ⚠ {warn}\n"));
-                                warnings.push(warn);
-                            }
-                        }
-                    }
-                }
-                HookTarget::Standalone {
-                    path,
-                    marker,
-                    cordis_patch,
-                    ..
-                } => {
-                    if dry_run {
-                        if let Some(cordis) = cordis_patch {
-                            match check_marked_block(&cordis, DSH_HOOK_START, DSH_HOOK_END) {
-                                Ok(_) => out.push_str(&format!(
-                                    "  ✔ would remove fastsh guard from {} and {}\n",
-                                    cordis.display(),
-                                    path.display()
-                                )),
-                                Err(e) => {
-                                    let enriched = format_cordis_hook_error(&cordis, &path, e);
-                                    let warn = format!("{}: {enriched}", cordis.display());
-                                    out.push_str(&format!("  ⚠ {warn}\n"));
-                                    warnings.push(warn);
-                                }
-                            }
-                        } else {
-                            out.push_str(&format!("  ✔ would remove {}\n", path.display()));
-                        }
-                    } else {
-                        match remove_standalone_hook(&path, marker, cordis_patch.as_deref()) {
-                            Ok(true) => {
-                                if let Some(cordis) = cordis_patch {
-                                    out.push_str(&format!(
-                                        "  ✔ removed fastsh guard from {} and {}\n",
-                                        cordis.display(),
-                                        path.display()
-                                    ));
-                                } else {
-                                    out.push_str(&format!("  ✔ removed {}\n", path.display()));
-                                }
-                            }
-                            Ok(false) => {}
-                            Err(e) => {
-                                let target = cordis_patch.as_deref().unwrap_or(&path);
-                                let warn = format!("{}: {e}", target.display());
-                                out.push_str(&format!("  ⚠ {warn}\n"));
-                                warnings.push(warn);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
+    let active_hooks = installed_hook_targets(detect_hook_targets(homes, &targets, true));
+    remove_hook_targets(active_hooks, dry_run, &mut out, &mut warnings);
 
     let shortcut_path = start_menu_shortcut_path(homes);
     if shortcut_path.is_file() {
@@ -4658,13 +4757,148 @@ model:
         let _ = fs::remove_dir_all(&base);
     }
 
+    fn t3_antigravity_root(homes: &HomePaths) -> PathBuf {
+        homes
+            .user_profile
+            .join(".t3")
+            .join("userdata")
+            .join("providers")
+            .join("antigravity")
+    }
+
+    #[test]
+    fn t3_antigravity_instances_install_filter_and_uninstall_roundtrip() {
+        let (base, homes) = temp_homes("t3_antigravity");
+        let exe = std::env::current_exe().unwrap();
+        let root = t3_antigravity_root(&homes);
+
+        // インスタンスが無い間はターゲットを出さない。
+        assert!(detect_t3_antigravity_dirs(&homes).is_empty());
+        assert!(detect_targets(&homes).iter().all(|t| t.id != "t3-antigravity"));
+
+        // `config` か `antigravity-acp` を持つ子ディレクトリだけが辞書順で見つかる。
+        let inst_b = root.join("bbb");
+        let inst_a = root.join("aaa");
+        fs::create_dir_all(inst_b.join("config")).unwrap();
+        fs::create_dir_all(inst_a.join("antigravity-acp")).unwrap();
+        fs::create_dir_all(root.join("noise")).unwrap();
+        fs::write(root.join("stray.txt"), "x").unwrap();
+        assert_eq!(detect_t3_antigravity_dirs(&homes), vec![inst_a.clone(), inst_b.clone()]);
+        let t3_targets: Vec<_> = detect_targets(&homes)
+            .into_iter()
+            .filter(|t| t.id == "t3-antigravity")
+            .collect();
+        assert_eq!(t3_targets.len(), 2);
+        assert!(t3_targets.iter().all(|t| t.detected));
+        assert_eq!(
+            t3_targets[1].config_path,
+            inst_b.join("config").join("mcp_config.json")
+        );
+        fs::remove_dir_all(&inst_a).unwrap();
+
+        let t3_config = inst_b.join("config");
+        let t3_mcp = t3_config.join("mcp_config.json");
+        fs::write(&t3_mcp, r#"{"mcpServers":{"hindsight":{"command":"hindsight.exe"}}}"#).unwrap();
+        let claude_cfg = homes.user_profile.join(".claude.json");
+        fs::write(&claude_cfg, "{}").unwrap();
+        let only_t3 = vec!["t3-antigravity".to_string()];
+
+        // dry-run は何も書かない。
+        let dry = run_install_filtered(&homes, &exe, true, None, true, true, Some(&only_t3)).unwrap();
+        assert!(dry.contains("T3 Code (Antigravity)"), "{dry}");
+        assert!(!t3_config.join("rules").exists());
+        assert!(!fs::read_to_string(&t3_mcp).unwrap().contains("fastsh"));
+
+        // `--only t3-antigravity` は Claude Code に触れない。
+        run_install_filtered(&homes, &exe, false, None, true, true, Some(&only_t3)).unwrap();
+        let mcp: Value = serde_json::from_str(&fs::read_to_string(&t3_mcp).unwrap()).unwrap();
+        assert_eq!(mcp["mcpServers"]["hindsight"]["command"], "hindsight.exe");
+        assert_eq!(mcp["mcpServers"]["fastsh"]["args"][0], "mcp");
+        let t3_rule = t3_config.join("rules").join("fastsh.md");
+        assert!(fs::read_to_string(&t3_rule)
+            .unwrap()
+            .starts_with("---\ntrigger: always_on\n"));
+        assert!(!t3_config.join("hooks.json").exists());
+        assert_eq!(fs::read_to_string(&claude_cfg).unwrap(), "{}");
+        assert!(!homes.user_profile.join(".claude").join("rules").join("fastsh.md").exists());
+
+        // フック込みの再導入でインスタンス直下の hooks.json に入る。
+        run_install_filtered(&homes, &exe, false, None, true, false, Some(&only_t3)).unwrap();
+        let t3_hooks = t3_config.join("hooks.json");
+        assert!(json_hook_has_fastsh(&t3_hooks, JsonHookKind::Antigravity));
+
+        run_uninstall_with_paths(&homes, false).unwrap();
+        let after: Value = serde_json::from_str(&fs::read_to_string(&t3_mcp).unwrap()).unwrap();
+        assert_eq!(after["mcpServers"]["hindsight"]["command"], "hindsight.exe");
+        assert!(after["mcpServers"].get("fastsh").is_none());
+        assert!(!t3_rule.exists());
+        assert!(!json_hook_has_fastsh(&t3_hooks, JsonHookKind::Antigravity));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn with_rules_no_hooks_removes_only_installed_fastsh_hooks_idempotently() {
+        let (base, homes) = temp_homes("rules_no_hooks_cleanup");
+        let exe = std::env::current_exe().unwrap();
+
+        let t3_config = t3_antigravity_root(&homes).join("inst1").join("config");
+        fs::create_dir_all(&t3_config).unwrap();
+        fs::write(t3_config.join("mcp_config.json"), "{}").unwrap();
+        let t3_hooks = t3_config.join("hooks.json");
+        fs::write(&t3_hooks, r#"{"user-hook":{"PreToolUse":[]}}"#).unwrap();
+
+        fs::write(homes.user_profile.join(".claude.json"), "{}").unwrap();
+        let claude_dir = homes.user_profile.join(".claude");
+        fs::create_dir_all(&claude_dir).unwrap();
+        let claude_settings = claude_dir.join("settings.json");
+        fs::write(
+            &claude_settings,
+            r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"user-check.sh"}]}]}}"#,
+        )
+        .unwrap();
+
+        run_install_with_opts(&homes, &exe, false, None, true, false).unwrap();
+        assert!(json_hook_has_fastsh(&t3_hooks, JsonHookKind::Antigravity));
+        assert!(json_hook_has_fastsh(&claude_settings, JsonHookKind::ClaudeCode));
+
+        // dry-run は削除予定を表示するだけで、ファイルは変えない。
+        let dry = run_install_with_opts(&homes, &exe, true, None, true, true).unwrap();
+        assert!(dry.contains("would remove fastsh hook from"), "{dry}");
+        assert!(json_hook_has_fastsh(&t3_hooks, JsonHookKind::Antigravity));
+        assert!(json_hook_has_fastsh(&claude_settings, JsonHookKind::ClaudeCode));
+
+        let out = run_install_with_opts(&homes, &exe, false, None, true, true).unwrap();
+        assert!(out.contains("removed fastsh hook from"), "{out}");
+        assert!(!json_hook_has_fastsh(&t3_hooks, JsonHookKind::Antigravity));
+        assert!(!json_hook_has_fastsh(&claude_settings, JsonHookKind::ClaudeCode));
+
+        // 兄弟のユーザーフックは残る。
+        let t3_val: Value = serde_json::from_str(&fs::read_to_string(&t3_hooks).unwrap()).unwrap();
+        assert!(t3_val.get("user-hook").is_some());
+        let claude_val: Value =
+            serde_json::from_str(&fs::read_to_string(&claude_settings).unwrap()).unwrap();
+        let pre = claude_val["hooks"]["PreToolUse"].as_array().unwrap();
+        assert_eq!(pre.len(), 1);
+        assert_eq!(pre[0]["hooks"][0]["command"], "user-check.sh");
+
+        // ルールは残り、2 回目は何も削除しない。
+        assert!(t3_config.join("rules").join("fastsh.md").is_file());
+        assert!(claude_dir.join("rules").join("fastsh.md").is_file());
+        let again = run_install_with_opts(&homes, &exe, false, None, true, true).unwrap();
+        assert!(!again.contains("Enforcement Hooks:"), "{again}");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn docs_cover_every_agent_display_name() {
         let readme = include_str!("../README.md");
         let setup = include_str!("../docs/AGENT_SETUP.md");
         for agent in AGENTS {
+            // T3 Code 対応は README に載せず、AGENT_SETUP.md のみで案内する。
             assert!(
-                readme.contains(agent.display_name),
+                agent.id == "t3-antigravity" || readme.contains(agent.display_name),
                 "README.md missing agent display_name `{}` (id: `{}`)",
                 agent.display_name,
                 agent.id
@@ -4688,6 +4922,8 @@ model:
         fs::create_dir_all(&oc_dir).unwrap();
         fs::write(oc_dir.join("opencode.json"), "{}").unwrap();
         fs::write(oc_dir.join("opencode.jsonc"), "{}").unwrap();
+        // T3 Code はインスタンスが存在するときだけターゲットになる。
+        fs::create_dir_all(t3_antigravity_root(&homes).join("inst1").join("config")).unwrap();
 
         let targets = detect_targets(&homes);
         for spec in AGENTS {

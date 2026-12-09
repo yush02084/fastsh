@@ -55,6 +55,7 @@ Print `<FASTSH_EXE>` first (`$env:LOCALAPPDATA\fastsh\fastsh.exe` — clients do
 | Client | MCP Config | Rule Placement |
 | --- | --- | --- |
 | **Antigravity** | `%USERPROFILE%\.gemini\config\mcp_config.json` / `.gemini\antigravity\mcp_config.json` | `%USERPROFILE%\.gemini\config\rules\fastsh.md` *(plus `antigravity\global_workflows\fastsh.md` when IDE dir exists)* |
+| **T3 Code (Antigravity)** | `%USERPROFILE%\.t3\userdata\providers\antigravity\<instance>\config\mcp_config.json` *(per instance)* | `<instance>\config\rules\fastsh.md` *(hooks: `<instance>\config\hooks.json`)* |
 | **Claude Code** | `%USERPROFILE%\.claude.json` (`claude mcp add fastsh -- "<FASTSH_EXE>" mcp`) | `%USERPROFILE%\.claude\rules\fastsh.md` or `CLAUDE.md` |
 | **Claude Desktop** | `%APPDATA%\Claude\claude_desktop_config.json` | Project / Custom Instructions |
 | **Cursor** | `%USERPROFILE%\.cursor\mcp.json` or `.cursor/mcp.json` | `.cursor/rules/fastsh.mdc` or `AGENTS.md` |

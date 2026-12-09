@@ -27,6 +27,8 @@ pub enum DetectMode {
     AntigravityDual,
     /// DSH profiles (`web`, `tui`, `headless`).
     DshProfiles,
+    /// T3 Code が管理する Antigravity インスタンス (`~/.t3/userdata/providers/antigravity/<id>/config`)。
+    T3AntigravityInstances,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -152,7 +154,7 @@ const DEVIN_BASE: HomeBase = if cfg!(windows) {
     HomeBase::XdgConfig
 };
 
-/// Canonical registry of all 15 supported coding agents.
+/// Canonical registry of all 16 supported coding agents.
 /// Ordering matters: `claude-code` MUST precede `claude-desktop`, `devin` MUST precede `windsurf`,
 /// and `oh-my-pi` MUST precede `pi`.
 pub const AGENTS: &[AgentSpec] = &[
@@ -658,6 +660,43 @@ pub const AGENTS: &[AgentSpec] = &[
             rel_path: &["extensions", "fastsh-guard.ts"],
         }),
     },
+    // 15. T3 Code (Antigravity)。ランタイム判定は `antigravity` 側に任せるため matcher / env ルールは空。
+    AgentSpec {
+        id: "t3-antigravity",
+        display_name: "T3 Code (Antigravity)",
+        default_preset: Some("gemini"),
+        client_matchers: &[],
+        runtime_env_rules: &[],
+        config: AgentConfigSpec {
+            label: "T3 Code (Antigravity)",
+            base: HomeBase::UserProfile,
+            rel_dir: &[".t3", "userdata", "providers", "antigravity"],
+            detect_rel_dir: None,
+            file_name: "mcp_config.json",
+            preferred_alt_file_name: None,
+            detect_mode: DetectMode::T3AntigravityInstances,
+            kind: ConfigKindSpec::JsonServers {
+                path: MCP_SERVERS_PATH,
+                shape: JsonServerShape::Standard,
+                ensure_schema_version: None,
+            },
+        },
+        // 実パスはインスタンスごとに `detect_rule_targets` が組み立てる。
+        rules: &[AgentRuleSpec {
+            base: HomeBase::UserProfile,
+            rel_path: &[".t3", "userdata", "providers", "antigravity"],
+            format: RuleFormat::OwnedFile {
+                always_on_frontmatter: true,
+                mcp_prefixed: false,
+            },
+            requires_dir: None,
+        }],
+        hook: Some(AgentHookSpec {
+            kind: AgentHookKind::JsonAntigravity,
+            base: HomeBase::UserProfile,
+            rel_path: &[".t3", "userdata", "providers", "antigravity"],
+        }),
+    },
 ];
 
 pub fn find_agent(id: &str) -> Option<&'static AgentSpec> {
@@ -788,8 +827,8 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
-    fn registry_has_15_unique_agents_in_canonical_order() {
-        assert_eq!(AGENTS.len(), 15);
+    fn registry_has_16_unique_agents_in_canonical_order() {
+        assert_eq!(AGENTS.len(), 16);
         let ids: Vec<&str> = AGENTS.iter().map(|a| a.id).collect();
         assert_eq!(
             ids,
@@ -809,14 +848,15 @@ mod tests {
                 "muse",
                 "oh-my-pi",
                 "pi",
+                "t3-antigravity",
             ]
         );
 
         let unique_ids: HashSet<&str> = ids.iter().copied().collect();
-        assert_eq!(unique_ids.len(), 15);
+        assert_eq!(unique_ids.len(), 16);
 
         let unique_names: HashSet<&str> = AGENTS.iter().map(|a| a.display_name).collect();
-        assert_eq!(unique_names.len(), 15);
+        assert_eq!(unique_names.len(), 16);
     }
 
     #[test]
@@ -931,6 +971,7 @@ mod tests {
         assert_eq!(display_name("missing"), "Other");
 
         assert_eq!(default_preset("antigravity"), Some("gemini"));
+        assert_eq!(default_preset("t3-antigravity"), Some("gemini"));
         assert_eq!(default_preset("claude-code"), Some("claude"));
         assert_eq!(default_preset("claude-desktop"), Some("claude"));
         assert_eq!(default_preset("codex"), Some("chatgpt"));
